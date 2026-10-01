@@ -139,7 +139,9 @@ For detailed analysis, refer to the documentation in `docs/`:
 - [Colab Free Tier Guide](docs/02_google_colab_guide.md)
 - [Limitations & Clinical Aspects](docs/03_limitations_and_clinical_aspects.md)
 - [Statistical Evaluation & Metrics](docs/04_evaluation_and_metrics.md)
-- [System Requirements & Hyperparameters](docs/05_system_requirements_and_experimental_setup.md)
+- [System Requirements & Hyperparameters](docs/system_requirements_and_experimental_setup.md)
+- [Beginner's Notebook & Code Walkthrough](docs/06_beginner_notebook_code_walkthrough.md)
+- [Pipeline Overview & Code Summary](docs/07_pipeline_overview_summary.md)
 
 ---
 
