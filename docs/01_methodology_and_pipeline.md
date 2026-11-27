@@ -11,8 +11,8 @@ Rather than relying on naive linear weighting or simple probability averaging, t
                                             │
                                             ▼
                          ┌─────────────────────────────────────┐
-                         │ Radiographic Preprocessing (CLAHE)  │
-                         │  Resize 224x224 → LAB L-ch CLAHE    │
+                         │ Preprocessing: ROI + CLAHE (224×224)│
+                         │  Border Trim → Joint ROI → L-CLAHE  │
                          └──────────────────┬──────────────────┘
                                             │
                              ┌──────────────┴──────────────┐
@@ -23,33 +23,43 @@ Rather than relying on naive linear weighting or simple probability averaging, t
                     │ Transfer Learn. │           │ Transfer Learn. │
                     └────────┬────────┘           └────────┬────────┘
                              │                             │
-                     P_ResNet(Osteo)               P_Dense(Osteo)
+                     P_ResNet(c∈{0,1})             P_Dense(c∈{0,1})
                              │                             │
                              └──────────────┬──────────────┘
                                             ▼
                                 ┌───────────────────────┐
-                                │ PSO-Tuned Fuzzy Engine│
-                                │  - PSO Bound & τ Tune │
-                                │  - Tri-Membership     │
-                                │  - Mamdani Rule Base  │
-                                │  - Centroid Defuzz.   │
+                                │   PSO Optimization    │
+                                │  (Val Bounds + Temp γ)│
+                                └───────────┬───────────┘
+                                            ▼
+                                ┌───────────────────────┐
+                                │  Mamdani Fuzzy Fusion │
+                                │  (9 Rules + Centroid) │
+                                └───────────┬───────────┘
+                                            ▼
+                                ┌───────────────────────┐
+                                │ Softmax Classification│
+                                │  Softmax(γ·[f_0,f_1]) │
                                 └───────────┬───────────┘
                                             ▼
                                  Final Confidence P_final
                                             │
                              ┌──────────────┴──────────────┐
                              ▼                             ▼
-                   Normal (P_final < τ*)        Osteoporosis (P_final ≥ τ*)
+                   Normal (P_final < 0.50)      Osteoporosis (P_final ≥ 0.50)
 ```
 
 ---
 
-## 1.5 Radiographic Image Enhancement (CLAHE)
+## 1.5 Radiographic ROI Extraction & Contrast Enhancement (CLAHE)
 
-Plain knee radiographs collected across heterogeneous imaging devices exhibit varying exposure levels, dynamic ranges, and local bone contrast. Before feature extraction, the notebook pipeline applies deterministic **Contrast Limited Adaptive Histogram Equalization (CLAHE)** (`RadiographicCLAHE`):
+Plain knee radiographs collected across heterogeneous imaging devices vary widely in aspect ratio (`h/w` from `0.82` up to `3.10`), exposure levels, and dark scanner margins. Before feature extraction, the notebook pipeline applies two deterministic preprocessing stages:
 
-- **Execution Order**: Images are converted to RGB, resized to $224 \times 224$, and enhanced with CLAHE (`clipLimit=2.0`, `tileGridSize=(8, 8)`) identically across **train, validation, test, and inference** splits. Resizing before CLAHE ensures every $8 \times 8$ tile corresponds to a consistent spatial region ($28 \times 28$ pixels) across variable raw scan resolutions.
-- **Luminance-Only Processing**: Each image is converted from `RGB` to `CIELAB` (`LAB`), CLAHE is applied strictly to the luminance (`L`) channel, and the channels are merged back to `RGB`.
+1. **Knee-Joint ROI Extraction (`KneeJointROIExtractor`)**:
+   - Trims dark scanner borders using an adaptive foreground mask (`gray > max(12.0, percentile(gray, 20))`) with a 45% minimum-span safety guard.
+   - On tall standing radiographs (`h > 1.25 * w`), computes smoothed horizontal bone-edge/intensity energy across the central 25%–75% vertical band to locate the knee joint center and crops an aspect-preserving square ROI (`crop_side = min(fg_h, 1.05 * fg_w)`). This prevents vertical trabecular squashing when resizing to $224 \times 224$.
+2. **Luminance-Only CLAHE (`RadiographicCLAHE`)**:
+   - After resizing the ROI to $224 \times 224$, converts `RGB` to `CIELAB` (`LAB`), applies CLAHE (`clipLimit=2.0`, `tileGridSize=(8, 8)`) strictly to the `L` channel, and merges back to `RGB` identically across **train, validation, test, and inference** splits.
 - **Why CLAHE over Alternatives**:
   - *Global Histogram Equalization* remaps intensities globally and tends to wash out mid-tones or blow out dense cortical bone due to large dark radiograph backgrounds.
   - *Sharpening* amplifies high-frequency noise and JPEG compression artifacts that can mislead DenseNet-201 micro-texture layers.

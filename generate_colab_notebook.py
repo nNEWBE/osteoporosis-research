@@ -269,12 +269,57 @@ splits = audit_and_prepare_manifests(DATA_DIR)
 """)
 
     # -------------------------------------------------------------
-    # SECTION 4: DATA LOADERS & AUGMENTATION
+    # SECTION 4: DATA LOADERS, ROI EXTRACTION, CLAHE & AUGMENTATION
     # -------------------------------------------------------------
-    add_md("""## 4. PyTorch DataLoaders with CLAHE Contrast Enhancement & Augmentations
-**CLAHE (Contrast Limited Adaptive Histogram Equalization)** (`clip_limit=2.0`, `tile_grid_size=(8, 8)`) is applied deterministically to the luminance (`L`) channel across all splits (train, val, test) after resizing to `224x224` to enhance trabecular bone micro-texture and cortical boundaries. Training-only geometric/photometric augmentations (Rotation, Horizontal Flip, ColorJitter, Affine) are then applied exclusively to the training set.""")
+    add_md("""## 4. PyTorch DataLoaders with Knee ROI Extraction, CLAHE & Augmentations
+1. **ROI Extraction (`KneeJointROIExtractor`)**: Trims dark scanner borders and extracts an aspect-preserving knee-joint Region of Interest on tall standing radiographs (`h > 1.25 * w`) so resizing to `224x224` avoids vertical bone squashing.
+2. **CLAHE (`RadiographicCLAHE`)**: Applies deterministic Contrast Limited Adaptive Histogram Equalization (`clip_limit=2.0`, `tile_grid_size=(8, 8)`) to the LAB luminance (`L`) channel across all splits.
+3. **Augmentations**: Geometric/photometric augmentations (Flip, Rotation, ColorJitter, Affine) are applied **only to the training set**.""")
 
-    add_code("""class RadiographicCLAHE:
+    add_code("""class KneeJointROIExtractor:
+    \"\"\"Trims dark borders and extracts an aspect-preserving knee-joint ROI on tall radiographs.\"\"\"
+    def __init__(self, target_aspect_thresh: float = 1.25, pad_ratio: float = 0.05):
+        self.target_aspect_thresh = target_aspect_thresh
+        self.pad_ratio = pad_ratio
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        gray = np.asarray(img.convert("L"), dtype=np.float32)
+        h, w = gray.shape
+        if h < 32 or w < 32:
+            return img
+
+        fg_thresh = max(12.0, float(np.percentile(gray, 20)))
+        col_mask = (gray > fg_thresh).mean(axis=0) > 0.10
+        row_mask = (gray > fg_thresh).mean(axis=1) > 0.10
+        xs, ys = np.where(col_mask)[0], np.where(row_mask)[0]
+        x0 = int(xs[0]) if len(xs) > 0 else 0
+        x1 = int(xs[-1]) + 1 if len(xs) > 0 else w
+        y0 = int(ys[0]) if len(ys) > 0 else 0
+        y1 = int(ys[-1]) + 1 if len(ys) > 0 else h
+
+        if (x1 - x0) < 0.45 * w:
+            x0, x1 = 0, w
+        if (y1 - y0) < 0.45 * h:
+            y0, y1 = 0, h
+
+        fg_w, fg_h = x1 - x0, y1 - y0
+        if fg_h > self.target_aspect_thresh * fg_w:
+            sub = gray[y0:y1, x0:x1]
+            band_top = int(0.25 * fg_h)
+            band_bot = max(band_top + 1, int(0.75 * fg_h))
+            v_grad = np.abs(np.diff(sub, axis=0, prepend=sub[:1, :])).mean(axis=1)
+            row_score = 0.6 * (v_grad / (v_grad.max() + 1e-6)) + 0.4 * (sub.mean(axis=1) / (sub.max() + 1e-6))
+            win = max(5, int(0.15 * fg_h))
+            smooth_score = np.convolve(row_score, np.ones(win, dtype=np.float32) / win, mode="same")
+            joint_rel_y = band_top + int(np.argmax(smooth_score[band_top:band_bot]))
+
+            crop_side = min(fg_h, int((1.0 + self.pad_ratio) * fg_w))
+            cy0 = max(y0, min(y1 - crop_side, (y0 + joint_rel_y) - crop_side // 2))
+            return img.crop((x0, cy0, x1, cy0 + crop_side))
+
+        return img.crop((x0, y0, x1, y1))
+
+class RadiographicCLAHE:
     \"\"\"Applies deterministic CLAHE on the LAB luminance channel (pickle-safe for DataLoader workers).\"\"\"
     def __init__(self, clip_limit: float = 2.0, tile_grid_size: Tuple[int, int] = (8, 8)):
         self.clip_limit = clip_limit
@@ -307,9 +352,11 @@ class KneeRadiographDataset(Dataset):
 # Standard ImageNet normalization for transfer learning
 imagenet_mean = [0.485, 0.456, 0.406]
 imagenet_std = [0.229, 0.224, 0.225]
+roi_extractor = KneeJointROIExtractor(target_aspect_thresh=1.25, pad_ratio=0.05)
 clahe_transform = RadiographicCLAHE(clip_limit=2.0, tile_grid_size=(8, 8))
 
 train_transform = transforms.Compose([
+    roi_extractor,
     transforms.Resize((224, 224)),
     clahe_transform,
     transforms.RandomHorizontalFlip(p=0.5),
@@ -321,6 +368,7 @@ train_transform = transforms.Compose([
 ])
 
 eval_transform = transforms.Compose([
+    roi_extractor,
     transforms.Resize((224, 224)),
     clahe_transform,
     transforms.ToTensor(),
@@ -535,16 +583,20 @@ print("Sequential Training Complete! Extracted probability arrays.")
 """)
 
     # -------------------------------------------------------------
-    # SECTION 8: FUZZY INFERENCE ENGINE + PSO OPTIMIZATION
+    # SECTION 8: PSO OPTIMIZATION -> FUZZY FUSION -> SOFTMAX
     # -------------------------------------------------------------
-    add_md("""## 8. Vectorized Fuzzy Logic Engine & PSO Optimization
-Implements the 9-rule Mamdani Fuzzy Inference System (FIS) with Centroid Defuzzification at decision threshold $\\tau = 0.50$, followed by **Particle Swarm Optimization (PSO)** on the validation set to tune the 7 fuzzy membership boundaries specifically for $\\tau = 0.50$ without touching the holdout test set.""")
+    add_md("""## 8. PSO Optimization → Fuzzy Fusion → Softmax Classification
+Implements the sequential decision pipeline:
+1. **PSO Optimization (`PSOFuzzyOptimizer`)**: Tunes the 7 Mamdani fuzzy membership boundaries and Softmax temperature $\\gamma$ strictly on the **validation set** at threshold $\\tau = 0.50$.
+2. **Fuzzy Fusion (`_mamdani_defuzz`)**: Evaluates the 9-rule Mamdani FIS + Centroid Defuzzification separately on both class channels ($\\text{Normal}$ and $\\text{Osteoporosis}$) to produce fused fuzzy class evidence $[\\tilde{f}_{\\text{Normal}},\\, \\tilde{f}_{\\text{Osteo}}]$.
+3. **Softmax Classification**: Applies temperature-scaled Softmax $\\text{Softmax}(\\gamma \\cdot [\\tilde{f}_{\\text{Normal}},\\, \\tilde{f}_{\\text{Osteo}}])$ to yield calibrated class probabilities centered at $\\tau = 0.50$.""")
 
     add_code("""class FuzzyFusionEngine:
-    def __init__(self, low_bounds=(0.15, 0.40), med_bounds=(0.25, 0.50, 0.75), high_bounds=(0.60, 0.85), n_disc=101):
+    def __init__(self, low_bounds=(0.15, 0.40), med_bounds=(0.25, 0.50, 0.75), high_bounds=(0.60, 0.85), softmax_temp: float = 4.0, n_disc=101):
         self.low_bounds = tuple(float(x) for x in low_bounds)
         self.med_bounds = tuple(float(x) for x in med_bounds)
         self.high_bounds = tuple(float(x) for x in high_bounds)
+        self.softmax_temp = float(softmax_temp)
         self.l_a, self.l_b = self.low_bounds
         self.m_a, self.m_b, self.m_c = self.med_bounds
         self.h_a, self.h_b = self.high_bounds
@@ -573,10 +625,7 @@ Implements the 9-rule Mamdani Fuzzy Inference System (FIS) with Centroid Defuzzi
         res[x >= self.h_b] = 1.0
         return np.clip(res, 0.0, 1.0)
 
-    def predict_proba(self, p_res: np.ndarray, p_den: np.ndarray) -> np.ndarray:
-        p1 = np.atleast_1d(np.asarray(p_res, dtype=np.float64))
-        p2 = np.atleast_1d(np.asarray(p_den, dtype=np.float64))
-
+    def _mamdani_defuzz(self, p1: np.ndarray, p2: np.ndarray) -> np.ndarray:
         l1, m1, h1 = self._mu_low(p1), self._mu_med(p1), self._mu_high(p1)
         l2, m2, h2 = self._mu_low(p2), self._mu_med(p2), self._mu_high(p2)
 
@@ -600,8 +649,23 @@ Implements the 9-rule Mamdani Fuzzy Inference System (FIS) with Centroid Defuzzi
         fallback = 0.5 * (p1 + p2)
         return np.clip(np.where(den > 1e-7, num / (den + 1e-9), fallback), 0.0, 1.0)
 
-# 1. Baseline Fuzzy Engine (Fixed Threshold tau = 0.50)
-fuzzy_engine = FuzzyFusionEngine()
+    def predict_fuzzy_logits(self, p_res: np.ndarray, p_den: np.ndarray) -> np.ndarray:
+        p1 = np.atleast_1d(np.asarray(p_res, dtype=np.float64))
+        p2 = np.atleast_1d(np.asarray(p_den, dtype=np.float64))
+        f_normal = self._mamdani_defuzz(1.0 - p1, 1.0 - p2)
+        f_osteo = self._mamdani_defuzz(p1, p2)
+        return np.stack([f_normal, f_osteo], axis=1)
+
+    def predict_proba(self, p_res: np.ndarray, p_den: np.ndarray) -> np.ndarray:
+        # Fuzzy Fusion -> Softmax Classification
+        fuzzy_logits = self.softmax_temp * self.predict_fuzzy_logits(p_res, p_den)
+        shifted = fuzzy_logits - np.max(fuzzy_logits, axis=1, keepdims=True)
+        exp_scores = np.exp(shifted)
+        softmax_probs = exp_scores / np.sum(exp_scores, axis=1, keepdims=True)
+        return softmax_probs[:, 1]
+
+# 1. Baseline Fuzzy Fusion -> Softmax (Fixed Threshold tau = 0.50)
+fuzzy_engine = FuzzyFusionEngine(softmax_temp=4.0)
 p_fuzzy_val = fuzzy_engine.predict_proba(p_resnet_val, p_dense_val)
 best_tau = 0.50
 pred_base = (p_fuzzy_val >= best_tau).astype(int)
@@ -610,11 +674,11 @@ fp_b = np.sum((pred_base == 1) & (y_val == 0))
 fn_b = np.sum((pred_base == 0) & (y_val == 1))
 best_val_f1 = float(2 * tp_b / (2 * tp_b + fp_b + fn_b + 1e-9))
 
-print(f"Baseline Fuzzy Threshold: tau = {best_tau:.2f} (Validation F1 = {best_val_f1:.4f})")
+print(f"Baseline Fuzzy->Softmax Threshold: tau = {best_tau:.2f} (Validation F1 = {best_val_f1:.4f})")
 
-# 2. Particle Swarm Optimization (PSO) for Fuzzy Membership Bounds at tau = 0.50
+# 2. Particle Swarm Optimization (PSO) -> Fuzzy Fusion -> Softmax
 class PSOFuzzyOptimizer:
-    \"\"\"Tunes [l_a, l_width, m_peak, m_left_w, m_right_w, h_b, h_width] on validation data at fixed tau.\"\"\"
+    \"\"\"Tunes [l_a, l_width, m_peak, m_left_w, m_right_w, h_b, h_width, softmax_temp] on validation data.\"\"\"
     def __init__(self, fixed_tau: float = 0.50, n_particles: int = 30, n_iters: int = 60, c1: float = 1.5, c2: float = 1.5, seed: int = 42):
         self.fixed_tau = float(fixed_tau)
         self.n_particles = n_particles
@@ -622,16 +686,16 @@ class PSOFuzzyOptimizer:
         self.c1 = c1
         self.c2 = c2
         self.seed = seed
-        self.lb = np.array([0.05, 0.15, 0.35, 0.15, 0.15, 0.75, 0.15], dtype=np.float64)
-        self.ub = np.array([0.25, 0.35, 0.65, 0.35, 0.35, 0.95, 0.35], dtype=np.float64)
+        self.lb = np.array([0.05, 0.15, 0.35, 0.15, 0.15, 0.75, 0.15, 1.0], dtype=np.float64)
+        self.ub = np.array([0.25, 0.35, 0.65, 0.35, 0.35, 0.95, 0.35, 8.0], dtype=np.float64)
 
     @staticmethod
     def decode(vec: np.ndarray):
-        l_a, l_w, m_b, m_wl, m_wr, h_b, h_w = vec
+        l_a, l_w, m_b, m_wl, m_wr, h_b, h_w, temp = vec
         low_bounds = (float(l_a), float(min(0.65, l_a + l_w)))
         med_bounds = (float(max(0.05, m_b - m_wl)), float(m_b), float(min(0.95, m_b + m_wr)))
         high_bounds = (float(max(0.35, h_b - h_w)), float(h_b))
-        return low_bounds, med_bounds, high_bounds
+        return low_bounds, med_bounds, high_bounds, float(temp)
 
     @staticmethod
     def _fitness(y_true: np.ndarray, y_prob: np.ndarray, tau: float) -> float:
@@ -655,7 +719,7 @@ class PSOFuzzyOptimizer:
         dim = len(self.lb)
         pos = rng.uniform(self.lb, self.ub, size=(self.n_particles, dim))
         # Seed particle 0 with baseline defaults so PSO guarantees >= baseline validation fitness
-        pos[0] = np.clip([0.15, 0.25, 0.50, 0.25, 0.25, 0.85, 0.25], self.lb, self.ub)
+        pos[0] = np.clip([0.15, 0.25, 0.50, 0.25, 0.25, 0.85, 0.25, 4.0], self.lb, self.ub)
         v_max = 0.20 * (self.ub - self.lb)
         vel = rng.uniform(-v_max, v_max, size=(self.n_particles, dim))
 
@@ -666,10 +730,10 @@ class PSOFuzzyOptimizer:
         history = []
 
         for it in range(self.n_iters):
-            w = 0.75 - 0.35 * (it / max(1, self.n_iters - 1))  # Linear inertia decay
+            w = 0.75 - 0.35 * (it / max(1, self.n_iters - 1))
             for i in range(self.n_particles):
-                low_b, med_b, high_b = self.decode(pos[i])
-                eng = FuzzyFusionEngine(low_bounds=low_b, med_bounds=med_b, high_bounds=high_b)
+                low_b, med_b, high_b, temp_i = self.decode(pos[i])
+                eng = FuzzyFusionEngine(low_bounds=low_b, med_bounds=med_b, high_bounds=high_b, softmax_temp=temp_i)
                 probs = eng.predict_proba(p_res_val, p_den_val)
                 fit = self._fitness(y_val, probs, self.fixed_tau)
 
@@ -687,8 +751,8 @@ class PSOFuzzyOptimizer:
             vel = np.clip(vel, -v_max, v_max)
             pos = np.clip(pos + vel, self.lb, self.ub)
 
-        low_opt, med_opt, high_opt = self.decode(gbest_pos)
-        best_engine = FuzzyFusionEngine(low_bounds=low_opt, med_bounds=med_opt, high_bounds=high_opt)
+        low_opt, med_opt, high_opt, temp_opt = self.decode(gbest_pos)
+        best_engine = FuzzyFusionEngine(low_bounds=low_opt, med_bounds=med_opt, high_bounds=high_opt, softmax_temp=temp_opt)
         return best_engine, self.fixed_tau, history, gbest_fit
 
 pso_optimizer = PSOFuzzyOptimizer(fixed_tau=0.50, n_particles=30, n_iters=60, seed=42)
@@ -696,11 +760,12 @@ pso_fuzzy_engine, pso_tau, pso_history, pso_best_fit = pso_optimizer.optimize(
     p_resnet_val, p_dense_val, y_val
 )
 
-# Save PSO configuration so Section 12/13 inference uses identical tuned bounds
+# Save PSO configuration so Section 12/13 inference uses identical tuned bounds & Softmax temperature
 pso_config = {
     "low_bounds": list(pso_fuzzy_engine.low_bounds),
     "med_bounds": list(pso_fuzzy_engine.med_bounds),
     "high_bounds": list(pso_fuzzy_engine.high_bounds),
+    "softmax_temp": float(pso_fuzzy_engine.softmax_temp),
     "tau": float(pso_tau),
     "val_fitness": float(pso_best_fit),
 }
@@ -708,13 +773,14 @@ with open("./pso_fuzzy_config.json", "w") as f:
     json.dump(pso_config, f, indent=2)
 
 print("=" * 75)
-print("PSO FUZZY OPTIMIZATION COMPLETE (Validation Set Only, tau = 0.50)")
+print("PSO -> FUZZY FUSION -> SOFTMAX OPTIMIZATION COMPLETE (Val Only, tau=0.50)")
 print("=" * 75)
 print(f"Best Composite Val Fitness (0.6*F1 + 0.4*AUC): {pso_best_fit:.4f}")
-print(f"Optimized low_bounds:  {tuple(round(x, 3) for x in pso_fuzzy_engine.low_bounds)}")
-print(f"Optimized med_bounds:  {tuple(round(x, 3) for x in pso_fuzzy_engine.med_bounds)}")
-print(f"Optimized high_bounds: {tuple(round(x, 3) for x in pso_fuzzy_engine.high_bounds)}")
-print(f"Decision threshold:    tau = {pso_tau:.2f}")
+print(f"Optimized low_bounds:   {tuple(round(x, 3) for x in pso_fuzzy_engine.low_bounds)}")
+print(f"Optimized med_bounds:   {tuple(round(x, 3) for x in pso_fuzzy_engine.med_bounds)}")
+print(f"Optimized high_bounds:  {tuple(round(x, 3) for x in pso_fuzzy_engine.high_bounds)}")
+print(f"Optimized Softmax Temp: gamma = {pso_fuzzy_engine.softmax_temp:.3f}")
+print(f"Decision threshold:     tau = {pso_tau:.2f}")
 print("Saved configuration to ./pso_fuzzy_config.json")
 """)
 
@@ -904,7 +970,7 @@ cam_samples = norm_samples + ost_samples
 cam_inputs, cam_rgbs, cam_meta = [], [], []
 for img_path, lbl, cls_name in cam_samples:
     pil_img = Image.open(img_path).convert("RGB")
-    clahe_224 = clahe_transform(pil_img.resize((224, 224)))
+    clahe_224 = clahe_transform(roi_extractor(pil_img).resize((224, 224)))
     cam_rgbs.append(np.asarray(clahe_224))
     cam_inputs.append(eval_transform(pil_img).unsqueeze(0).to(device))
     cam_meta.append((os.path.basename(img_path), cls_name))
@@ -1038,6 +1104,37 @@ drive.mount('/content/drive')
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 DRIVE_MODEL_DIR = "/content/drive/MyDrive/Osteoporosis_Models"
 
+class KneeJointROIExtractor:
+    def __init__(self, target_aspect_thresh=1.25, pad_ratio=0.05):
+        self.target_aspect_thresh = target_aspect_thresh
+        self.pad_ratio = pad_ratio
+
+    def __call__(self, img):
+        gray = np.asarray(img.convert("L"), dtype=np.float32)
+        h, w = gray.shape
+        if h < 32 or w < 32:
+            return img
+        fg_thresh = max(12.0, float(np.percentile(gray, 20)))
+        xs = np.where((gray > fg_thresh).mean(axis=0) > 0.10)[0]
+        ys = np.where((gray > fg_thresh).mean(axis=1) > 0.10)[0]
+        x0, x1 = (int(xs[0]), int(xs[-1]) + 1) if len(xs) > 0 else (0, w)
+        y0, y1 = (int(ys[0]), int(ys[-1]) + 1) if len(ys) > 0 else (0, h)
+        if (x1 - x0) < 0.45 * w: x0, x1 = 0, w
+        if (y1 - y0) < 0.45 * h: y0, y1 = 0, h
+        fg_w, fg_h = x1 - x0, y1 - y0
+        if fg_h > self.target_aspect_thresh * fg_w:
+            sub = gray[y0:y1, x0:x1]
+            b0, b1 = int(0.25 * fg_h), max(int(0.25 * fg_h) + 1, int(0.75 * fg_h))
+            v_grad = np.abs(np.diff(sub, axis=0, prepend=sub[:1, :])).mean(axis=1)
+            row_score = 0.6 * (v_grad / (v_grad.max() + 1e-6)) + 0.4 * (sub.mean(axis=1) / (sub.max() + 1e-6))
+            win = max(5, int(0.15 * fg_h))
+            smooth = np.convolve(row_score, np.ones(win, dtype=np.float32) / win, mode="same")
+            cy = y0 + b0 + int(np.argmax(smooth[b0:b1]))
+            crop_side = min(fg_h, int((1.0 + self.pad_ratio) * fg_w))
+            cy0 = max(y0, min(y1 - crop_side, cy - crop_side // 2))
+            return img.crop((x0, cy0, x1, cy0 + crop_side))
+        return img.crop((x0, y0, x1, y1))
+
 class RadiographicCLAHE:
     def __init__(self, clip_limit=2.0, tile_grid_size=(8, 8)):
         self.clip_limit = clip_limit
@@ -1050,8 +1147,9 @@ class RadiographicCLAHE:
         l_enhanced = cv2.createCLAHE(clipLimit=self.clip_limit, tileGridSize=self.tile_grid_size).apply(l_chan)
         return Image.fromarray(cv2.cvtColor(cv2.merge((l_enhanced, a_chan, b_chan)), cv2.COLOR_LAB2RGB))
 
-# Preprocessing
+# Preprocessing (ROI Extraction + CLAHE)
 eval_transform = transforms.Compose([
+    KneeJointROIExtractor(target_aspect_thresh=1.25, pad_ratio=0.05),
     transforms.Resize((224, 224)),
     RadiographicCLAHE(clip_limit=2.0, tile_grid_size=(8, 8)),
     transforms.ToTensor(),
@@ -1122,6 +1220,37 @@ from torchvision import transforms, models
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+class KneeJointROIExtractor:
+    def __init__(self, target_aspect_thresh=1.25, pad_ratio=0.05):
+        self.target_aspect_thresh = target_aspect_thresh
+        self.pad_ratio = pad_ratio
+
+    def __call__(self, img):
+        gray = np.asarray(img.convert("L"), dtype=np.float32)
+        h, w = gray.shape
+        if h < 32 or w < 32:
+            return img
+        fg_thresh = max(12.0, float(np.percentile(gray, 20)))
+        xs = np.where((gray > fg_thresh).mean(axis=0) > 0.10)[0]
+        ys = np.where((gray > fg_thresh).mean(axis=1) > 0.10)[0]
+        x0, x1 = (int(xs[0]), int(xs[-1]) + 1) if len(xs) > 0 else (0, w)
+        y0, y1 = (int(ys[0]), int(ys[-1]) + 1) if len(ys) > 0 else (0, h)
+        if (x1 - x0) < 0.45 * w: x0, x1 = 0, w
+        if (y1 - y0) < 0.45 * h: y0, y1 = 0, h
+        fg_w, fg_h = x1 - x0, y1 - y0
+        if fg_h > self.target_aspect_thresh * fg_w:
+            sub = gray[y0:y1, x0:x1]
+            b0, b1 = int(0.25 * fg_h), max(int(0.25 * fg_h) + 1, int(0.75 * fg_h))
+            v_grad = np.abs(np.diff(sub, axis=0, prepend=sub[:1, :])).mean(axis=1)
+            row_score = 0.6 * (v_grad / (v_grad.max() + 1e-6)) + 0.4 * (sub.mean(axis=1) / (sub.max() + 1e-6))
+            win = max(5, int(0.15 * fg_h))
+            smooth = np.convolve(row_score, np.ones(win, dtype=np.float32) / win, mode="same")
+            cy = y0 + b0 + int(np.argmax(smooth[b0:b1]))
+            crop_side = min(fg_h, int((1.0 + self.pad_ratio) * fg_w))
+            cy0 = max(y0, min(y1 - crop_side, cy - crop_side // 2))
+            return img.crop((x0, cy0, x1, cy0 + crop_side))
+        return img.crop((x0, y0, x1, y1))
+
 class RadiographicCLAHE:
     def __init__(self, clip_limit=2.0, tile_grid_size=(8, 8)):
         self.clip_limit = clip_limit
@@ -1134,9 +1263,11 @@ class RadiographicCLAHE:
         l_enhanced = cv2.createCLAHE(clipLimit=self.clip_limit, tileGridSize=self.tile_grid_size).apply(l_chan)
         return Image.fromarray(cv2.cvtColor(cv2.merge((l_enhanced, a_chan, b_chan)), cv2.COLOR_LAB2RGB))
 
-# 1. Image Preprocessing (matches training CLAHE pipeline)
+# 1. Image Preprocessing (matches training ROI + CLAHE pipeline)
+roi_op = KneeJointROIExtractor(target_aspect_thresh=1.25, pad_ratio=0.05)
 clahe_op = RadiographicCLAHE(clip_limit=2.0, tile_grid_size=(8, 8))
 eval_transform = transforms.Compose([
+    roi_op,
     transforms.Resize((224, 224)),
     clahe_op,
     transforms.ToTensor(),
@@ -1224,12 +1355,13 @@ if 'resnet_model' not in globals() or 'densenet_model' not in globals():
             "Please run the training cells above (Section 6 & 7) once so weights are created."
         )
 
-# 3. PSO-Tuned Fuzzy Logic Engine
+# 3. PSO-Tuned Fuzzy Fusion -> Softmax Classifier
 class StandaloneFuzzy:
-    def __init__(self, low_bounds=(0.15, 0.40), med_bounds=(0.25, 0.50, 0.75), high_bounds=(0.60, 0.85)):
+    def __init__(self, low_bounds=(0.15, 0.40), med_bounds=(0.25, 0.50, 0.75), high_bounds=(0.60, 0.85), softmax_temp=4.0):
         self.l_a, self.l_b = low_bounds
         self.m_a, self.m_b, self.m_c = med_bounds
         self.h_a, self.h_b = high_bounds
+        self.softmax_temp = float(softmax_temp)
         self.y = np.linspace(0.0, 1.0, 101)
         self.out_l = np.clip((self.l_b - self.y) / (self.l_b - self.l_a + 1e-9), 0.0, 1.0)
         self.out_l[self.y <= self.l_a] = 1.0; self.out_l[self.y >= self.l_b] = 0.0
@@ -1237,7 +1369,7 @@ class StandaloneFuzzy:
         self.out_h = np.clip((self.y - self.h_a) / (self.h_b - self.h_a + 1e-9), 0.0, 1.0)
         self.out_h[self.y >= self.h_b] = 1.0; self.out_h[self.y <= self.h_a] = 0.0
 
-    def predict(self, p1, p2):
+    def _mamdani(self, p1, p2):
         l1, m1, h1 = self._fuzz(p1)
         l2, m2, h2 = self._fuzz(p2)
         w = [min(l1,l2), min(l1,m2), min(l1,h2), min(m1,l2), min(m1,m2), min(m1,h2), min(h1,l2), min(h1,m2), min(h1,h2)]
@@ -1248,6 +1380,13 @@ class StandaloneFuzzy:
         ])
         den = np.sum(agg)
         return float(np.sum(agg * self.y) / (den + 1e-9)) if den > 1e-7 else float(0.5*(p1+p2))
+
+    def predict(self, p1, p2):
+        f_norm = self._mamdani(1.0 - p1, 1.0 - p2)
+        f_ost = self._mamdani(p1, p2)
+        logits = self.softmax_temp * np.array([f_norm, f_ost], dtype=np.float64)
+        exp_l = np.exp(logits - np.max(logits))
+        return float((exp_l / np.sum(exp_l))[1])
 
     def _fuzz(self, x):
         l = max(0.0, min(1.0, (self.l_b - x) / (self.l_b - self.l_a + 1e-9))) if x > self.l_a else 1.0
@@ -1261,9 +1400,9 @@ pso_cfg_path = next((p for p in ["./pso_fuzzy_config.json", "/content/drive/MyDr
 if pso_cfg_path:
     with open(pso_cfg_path, "r") as f:
         _cfg = json.load(f)
-    fuzzy_engine = StandaloneFuzzy(_cfg["low_bounds"], _cfg["med_bounds"], _cfg["high_bounds"])
+    fuzzy_engine = StandaloneFuzzy(_cfg["low_bounds"], _cfg["med_bounds"], _cfg["high_bounds"], _cfg.get("softmax_temp", 4.0))
     best_tau = float(_cfg["tau"])
-    print(f"Loaded PSO-tuned fuzzy config from {pso_cfg_path} (tau={best_tau:.3f})")
+    print(f"Loaded PSO-tuned fuzzy->softmax config from {pso_cfg_path} (gamma={fuzzy_engine.softmax_temp:.2f}, tau={best_tau:.2f})")
 else:
     fuzzy_engine = StandaloneFuzzy()
     best_tau = 0.50
@@ -1293,7 +1432,7 @@ else:
             tensor = eval_transform(img).unsqueeze(0).to(device)
             cam_res, p_res = gcam_res.generate(tensor, class_idx=1)
             cam_den, p_den = gcam_den.generate(tensor, class_idx=1)
-            clahe_rgb = np.asarray(clahe_op(img.resize((224, 224))))
+            clahe_rgb = np.asarray(clahe_op(roi_op(img).resize((224, 224))))
 
             p_fuz = fuzzy_engine.predict(p_res, p_den)
             diagnosis = "OSTEOPOROSIS" if p_fuz >= best_tau else "NORMAL"
@@ -1301,7 +1440,7 @@ else:
 
             fig, (ax1, ax2, ax3, ax4) = plt.subplots(1, 4, figsize=(20, 4.5))
             ax1.imshow(clahe_rgb)
-            ax1.set_title(f"CLAHE Input\\n{filename}", fontsize=10, fontweight="bold")
+            ax1.set_title(f"ROI + CLAHE Input\\n{filename}", fontsize=10, fontweight="bold")
             ax1.axis("off")
 
             ax2.imshow(_overlay_cam(clahe_rgb, cam_res))

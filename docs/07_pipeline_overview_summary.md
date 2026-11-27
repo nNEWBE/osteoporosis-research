@@ -28,7 +28,7 @@ This document provides a fast, high-level summary of the clinical motivation, en
   [ 3. Clean 731-Image Cohort ] ──── Stratified 70% Train (510), 15% Val (109), 15% Test (112)
                  │
                  ▼
-  [ 4. PyTorch DataLoaders ] ─────── CLAHE contrast enhancement (all splits) + Train-only augmentations
+  [ 4. PyTorch DataLoaders ] ─────── Knee ROI Extraction + CLAHE (all splits) + Train-only augmentations
                  │
                  ▼
   [ 5. Sequential Model Training ] ── Uses FP16 Mixed Precision (AMP) to prevent VRAM crashes
@@ -36,9 +36,9 @@ This document provides a fast, high-level summary of the clinical motivation, en
        └── Train DenseNet-201 (20 epochs) > Save weights & predictions ──> Purge GPU memory
                  │
                  ▼
-  [ 6. Fuzzy Engine + PSO Tuning ] ── Fuzzifies probabilities (Low/Med/High)
-                 │                   Evaluates 9 Mamdani clinical rules + Centroid Defuzzification
-                 │                   Runs 30-particle PSO on validation set to tune bounds & τ*
+  [ 6. PSO -> Fuzzy Fusion -> Softmax ] ── Runs 30-particle PSO on val set (7 bounds + temp γ)
+                 │                         9-rule Mamdani FIS + Centroid on Normal & Osteo
+                 │                         Softmax(γ·[f_Normal, f_Osteo]) at τ = 0.50
                  │
                  ▼
   [ 7. Test Set Benchmarking ] ───── Evaluates 5 models on 112 unseen images
