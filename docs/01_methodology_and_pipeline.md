@@ -9,6 +9,12 @@ Rather than relying on naive linear weighting or simple probability averaging, t
 ```text
                                   Knee Radiograph Input
                                             │
+                                            ▼
+                         ┌─────────────────────────────────────┐
+                         │ Radiographic Preprocessing (CLAHE)  │
+                         │  Resize 224x224 → LAB L-ch CLAHE    │
+                         └──────────────────┬──────────────────┘
+                                            │
                              ┌──────────────┴──────────────┐
                              │                             │
                              ▼                             ▼
@@ -22,7 +28,8 @@ Rather than relying on naive linear weighting or simple probability averaging, t
                              └──────────────┬──────────────┘
                                             ▼
                                 ┌───────────────────────┐
-                                │ Fuzzy Inference Engine│
+                                │ PSO-Tuned Fuzzy Engine│
+                                │  - PSO Bound & τ Tune │
                                 │  - Tri-Membership     │
                                 │  - Mamdani Rule Base  │
                                 │  - Centroid Defuzz.   │
@@ -32,8 +39,22 @@ Rather than relying on naive linear weighting or simple probability averaging, t
                                             │
                              ┌──────────────┴──────────────┐
                              ▼                             ▼
-                   Normal (P_final < τ)         Osteoporosis (P_final ≥ τ)
+                   Normal (P_final < τ*)        Osteoporosis (P_final ≥ τ*)
 ```
+
+---
+
+## 1.5 Radiographic Image Enhancement (CLAHE)
+
+Plain knee radiographs collected across heterogeneous imaging devices exhibit varying exposure levels, dynamic ranges, and local bone contrast. Before feature extraction, the notebook pipeline applies deterministic **Contrast Limited Adaptive Histogram Equalization (CLAHE)** (`RadiographicCLAHE`):
+
+- **Execution Order**: Images are converted to RGB, resized to $224 \times 224$, and enhanced with CLAHE (`clipLimit=2.0`, `tileGridSize=(8, 8)`) identically across **train, validation, test, and inference** splits. Resizing before CLAHE ensures every $8 \times 8$ tile corresponds to a consistent spatial region ($28 \times 28$ pixels) across variable raw scan resolutions.
+- **Luminance-Only Processing**: Each image is converted from `RGB` to `CIELAB` (`LAB`), CLAHE is applied strictly to the luminance (`L`) channel, and the channels are merged back to `RGB`.
+- **Why CLAHE over Alternatives**:
+  - *Global Histogram Equalization* remaps intensities globally and tends to wash out mid-tones or blow out dense cortical bone due to large dark radiograph backgrounds.
+  - *Sharpening* amplifies high-frequency noise and JPEG compression artifacts that can mislead DenseNet-201 micro-texture layers.
+  - *Denoising* blurs subtle **trabecular bone micro-architecture**, which is a primary radiographic biomarker of osteoporosis.
+  - *CLAHE* enhances local trabecular contrast tile-by-tile while bounding amplification via `clipLimit=2.0`.
 
 ---
 
@@ -139,16 +160,42 @@ $$\hat{Y} = \begin{cases} \text{Osteoporosis} & P_{\text{final}} \ge \tau \\ \te
 
 ---
 
+### 3.6 Particle Swarm Optimization (PSO) of Membership Bounds
+
+While manual triangular/trapezoidal bounds provide a strong baseline, fixed membership curves may be suboptimal for calibrated probabilities produced after CLAHE preprocessing. In the notebook pipeline (`PSOFuzzyOptimizer`), **Particle Swarm Optimization (PSO)** automatically tunes the 7 membership boundary parameters strictly on the **validation set** (zero test-set leakage) at fixed decision threshold $\tau = 0.50$.
+
+1. **7-Dimensional Monotonic Particle Parameterization**:
+   Each particle encodes $\mathbf{x} = [l_a,\, l_w,\, m_b,\, m_{wl},\, m_{wr},\, h_b,\, h_w]^\top$ within bounded ranges:
+   - `low_bounds` $= (l_a,\, \min(0.65,\, l_a + l_w))$, with $l_a \in [0.05, 0.25],\; l_w \in [0.15, 0.35]$
+   - `med_bounds` $= (\max(0.05,\, m_b - m_{wl}),\, m_b,\, \min(0.95,\, m_b + m_{wr}))$, with $m_b \in [0.35, 0.65],\; m_{wl}, m_{wr} \in [0.15, 0.35]$
+   - `high_bounds` $= (\max(0.35,\, h_b - h_w),\, h_b)$, with $h_b \in [0.75, 0.95],\; h_w \in [0.15, 0.35]$
+   - Fixed clinical threshold $\tau = 0.50$
+
+   Parameterizing via non-negative widths guarantees every particle decodes into valid, non-degenerate, properly ordered membership functions. Particle 0 is seeded with the baseline defaults so PSO is guaranteed to match or exceed baseline validation fitness.
+
+2. **Composite Validation Fitness Objective**:
+   To balance thresholded classification quality with probability ranking calibration, each particle maximizes:
+   $$\mathcal{J}(\mathbf{x}) = 0.60 \cdot \text{F1}_{\text{val}}(\tau) + 0.40 \cdot \text{ROC-AUC}_{\text{val}}$$
+
+3. **Swarm Dynamics**:
+   - **Swarm configuration**: $30$ particles, $60$ iterations (`seed=42`), cognitive/social coefficients $c_1 = c_2 = 1.5$, velocity clamping $v_{\max} = 0.20\,(\text{ub} - \text{lb})$, and linearly decaying inertia $w(t) = 0.75 - 0.35 \cdot \frac{t}{T-1}$.
+   - **Persistence**: Tuned parameters (`low_bounds`, `med_bounds`, `high_bounds`, `tau`, and `val_fitness`) are exported to `pso_fuzzy_config.json` and backed up to Google Drive for consistent inference.
+
+---
+
 ## 4. End-to-End Experimental Protocol
 
 1. **Dataset Sanitation**: Hash checking to remove intra-class duplicates and cross-class contradictions.
 2. **Stratified Splitting**: 70% Train, 15% Validation, 15% Test.
-3. **Training Phase 1**: ResNet-101 fine-tuning with cosine annealing and mixed precision.
-4. **Training Phase 2**: DenseNet-201 fine-tuning under identical data partitions.
-5. **Validation Phase**:
+3. **Radiographic Enhancement (CLAHE)**: Deterministic $224 \times 224$ resize + LAB luminance CLAHE (`clipLimit=2.0`, `tileGridSize=(8, 8)`) across all splits; train-only geometric/photometric augmentations.
+4. **Training Phase 1**: ResNet-101 fine-tuning with mixed precision (AMP) and gradient clipping.
+5. **Training Phase 2**: DenseNet-201 fine-tuning under identical data partitions.
+6. **Validation Phase**:
    - Extract validation probabilities from both models.
-   - Calibrate fuzzy membership intervals.
-   - Determine optimal classification threshold $\tau^*$.
-6. **Testing Phase**:
-   - Evaluate ResNet-101, DenseNet-201, Simple Average, and Fuzzy Fusion on the untouched test set.
-   - Compute 95% Confidence Intervals via 1,000-sample bootstrapping.
+   - Establish baseline fuzzy grid-search threshold $\tau$.
+   - Run 30-particle PSO (`PSOFuzzyOptimizer`) on validation probabilities to optimize fuzzy bounds and $\tau^*$, exporting `pso_fuzzy_config.json`.
+7. **Testing Phase**:
+   - Evaluate ResNet-101, DenseNet-201, Simple Average, Baseline Fuzzy Fusion, and PSO-Fuzzy Fusion on the untouched test set.
+   - Compute 95% Confidence Intervals via 1,000-sample bootstrapping and generate 2×2 diagnostic figures (PSO convergence, membership curves, confusion matrix, ROC curves).
+8. **Visual Explainability (Grad-CAM)**:
+   - Compute post-hoc **Gradient-weighted Class Activation Maps (Grad-CAM)** from `resnet101.layer4[-1]` and `densenet201.features.norm5` (using tensor cloning to isolate `DenseNet` downstream `inplace=True` ReLU) on representative test radiographs (`gradcam_explainability.png`) and interactive inference images.

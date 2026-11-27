@@ -616,10 +616,25 @@ splits = audit_and_prepare_manifests(DATA_DIR)
 
 ---
 
-### Section 4: PyTorch DataLoaders & Radiographic Augmentations
+### Section 4: PyTorch DataLoaders, CLAHE Contrast Enhancement & Augmentations
 
 #### The Code:
 ```python
+class RadiographicCLAHE:
+    """Applies deterministic CLAHE on the LAB luminance channel (pickle-safe for DataLoader workers)."""
+    def __init__(self, clip_limit: float = 2.0, tile_grid_size: Tuple[int, int] = (8, 8)):
+        self.clip_limit = clip_limit
+        self.tile_grid_size = tile_grid_size
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        arr = np.asarray(img)
+        lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB)
+        l_chan, a_chan, b_chan = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=self.clip_limit, tileGridSize=self.tile_grid_size)
+        l_enhanced = clahe.apply(l_chan)
+        merged = cv2.merge((l_enhanced, a_chan, b_chan))
+        return Image.fromarray(cv2.cvtColor(merged, cv2.COLOR_LAB2RGB))
+
 class KneeRadiographDataset(Dataset):
     def __init__(self, samples: List[Tuple[str, int, str]], transform=None):
         self.samples = samples
@@ -638,9 +653,11 @@ class KneeRadiographDataset(Dataset):
 # Standard ImageNet normalization for transfer learning
 imagenet_mean = [0.485, 0.456, 0.406]
 imagenet_std = [0.229, 0.224, 0.225]
+clahe_transform = RadiographicCLAHE(clip_limit=2.0, tile_grid_size=(8, 8))
 
 train_transform = transforms.Compose([
     transforms.Resize((224, 224)),
+    clahe_transform,
     transforms.RandomHorizontalFlip(p=0.5),
     transforms.RandomRotation(degrees=10),
     transforms.ColorJitter(brightness=0.1, contrast=0.1),
@@ -651,6 +668,7 @@ train_transform = transforms.Compose([
 
 eval_transform = transforms.Compose([
     transforms.Resize((224, 224)),
+    clahe_transform,
     transforms.ToTensor(),
     transforms.Normalize(mean=imagenet_mean, std=imagenet_std)
 ])
@@ -664,6 +682,9 @@ test_loader = DataLoader(KneeRadiographDataset(splits["test"], eval_transform), 
 ```
 
 #### Exhaustive Line-by-Line Breakdown:
+0. **`class RadiographicCLAHE:`**
+   - **What it does**: Applies **Contrast Limited Adaptive Histogram Equalization (CLAHE)** (`clip_limit=2.0`, `tile_grid_size=(8, 8)`) to the `L` (luminance) channel in `CIELAB` color space after resizing to `224x224`, and is applied identically in `train_transform` and `eval_transform`.
+   - **Why it is necessary**: Radiographs vary in exposure across scanners; CLAHE sharpens local trabecular bone contrast without blowing out bright bone or blurring fine trabecular pores. Creating `cv2.createCLAHE(...)` inside `__call__` keeps the transform pickle-safe for `DataLoader(..., num_workers=2)`.
 1. **`class KneeRadiographDataset(Dataset):`**
    - **What it does**: Declares a custom dataset class inheriting from PyTorch's `torch.utils.data.Dataset`.
    - **Why it is necessary**: PyTorch requires a standard interface with `__len__` and `__getitem__` to load samples on demand.
@@ -1124,83 +1145,42 @@ print("Sequential Training Complete! Extracted probability arrays.")
 
 ---
 
-### Section 8: The Vectorized Fuzzy Logic Inference Engine
+### Section 8: Vectorized Fuzzy Logic Engine & PSO Optimization
 
 #### The Code:
 ```python
 class FuzzyFusionEngine:
     def __init__(self, low_bounds=(0.15, 0.40), med_bounds=(0.25, 0.50, 0.75), high_bounds=(0.60, 0.85), n_disc=101):
-        self.l_a, self.l_b = low_bounds
-        self.m_a, self.m_b, self.m_c = med_bounds
-        self.h_a, self.h_b = high_bounds
+        self.low_bounds = tuple(float(x) for x in low_bounds)
+        self.med_bounds = tuple(float(x) for x in med_bounds)
+        self.high_bounds = tuple(float(x) for x in high_bounds)
+        self.l_a, self.l_b = self.low_bounds
+        self.m_a, self.m_b, self.m_c = self.med_bounds
+        self.h_a, self.h_b = self.high_bounds
         self.y_universe = np.linspace(0.0, 1.0, n_disc)
 
         # Precompute output membership curves
         self.out_l = self._mu_low(self.y_universe)
         self.out_m = self._mu_med(self.y_universe)
         self.out_h = self._mu_high(self.y_universe)
+    ...
 
-    def _mu_low(self, x):
-        res = np.ones_like(x, dtype=np.float64)
-        m = (x > self.l_a) & (x < self.l_b)
-        res[m] = (self.l_b - x[m]) / (self.l_b - self.l_a + 1e-9)
-        res[x >= self.l_b] = 0.0
-        return np.clip(res, 0.0, 1.0)
-
-    def _mu_med(self, x):
-        a, b, c = self.m_a, self.m_b, self.m_c
-        return np.clip(np.maximum(0.0, np.minimum((x - a) / (b - a + 1e-9), (c - x) / (c - b + 1e-9))), 0.0, 1.0)
-
-    def _mu_high(self, x):
-        res = np.zeros_like(x, dtype=np.float64)
-        m = (x > self.h_a) & (x < self.h_b)
-        res[m] = (x[m] - self.h_a) / (self.h_b - self.h_a + 1e-9)
-        res[x >= self.h_b] = 1.0
-        return np.clip(res, 0.0, 1.0)
-
-    def predict_proba(self, p_res: np.ndarray, p_den: np.ndarray) -> np.ndarray:
-        p1 = np.atleast_1d(np.asarray(p_res, dtype=np.float64))
-        p2 = np.atleast_1d(np.asarray(p_den, dtype=np.float64))
-
-        l1, m1, h1 = self._mu_low(p1), self._mu_med(p1), self._mu_high(p1)
-        l2, m2, h2 = self._mu_low(p2), self._mu_med(p2), self._mu_high(p2)
-
-        # 9 Mamdani Rules (Min t-norm)
-        w1, w2, w3 = np.minimum(l1, l2), np.minimum(l1, m2), np.minimum(l1, h2)
-        w4, w5, w6 = np.minimum(m1, l2), np.minimum(m1, m2), np.minimum(m1, h2)
-        w7, w8, w9 = np.minimum(h1, l2), np.minimum(h1, m2), np.minimum(h1, h2)
-
-        fire_low = np.maximum.reduce([w1, w2, w4])
-        fire_med = np.maximum.reduce([w3, w5, w7])
-        fire_high = np.maximum.reduce([w6, w8, w9])
-
-        # Centroid Defuzzification across Y universe
-        c_low = np.minimum(fire_low[:, None], self.out_l[None, :])
-        c_med = np.minimum(fire_med[:, None], self.out_m[None, :])
-        c_high = np.minimum(fire_high[:, None], self.out_h[None, :])
-        agg = np.maximum.reduce([c_low, c_med, c_high])
-
-        num = np.sum(agg * self.y_universe, axis=1)
-        den = np.sum(agg, axis=1)
-        fallback = 0.5 * (p1 + p2)
-        return np.clip(np.where(den > 1e-7, num / (den + 1e-9), fallback), 0.0, 1.0)
-
+# 1. Baseline Fuzzy Engine (Fixed Threshold tau = 0.50)
 fuzzy_engine = FuzzyFusionEngine()
-
-# Tune optimal threshold tau on validation set
 p_fuzzy_val = fuzzy_engine.predict_proba(p_resnet_val, p_dense_val)
-best_tau, best_val_f1 = 0.50, 0.0
-for tau in np.linspace(0.30, 0.70, 41):
-    pred = (p_fuzzy_val >= tau).astype(int)
-    tp = np.sum((pred == 1) & (y_val == 1))
-    fp = np.sum((pred == 1) & (y_val == 0))
-    fn = np.sum((pred == 0) & (y_val == 1))
-    f1 = 2 * tp / (2 * tp + fp + fn + 1e-9)
-    if f1 > best_val_f1:
-        best_val_f1, best_tau = f1, float(tau)
+best_tau = 0.50
 
-print(f"Optimal Fuzzy Decision Threshold: tau = {best_tau:.2f} (Validation F1 = {best_val_f1:.4f})")
+# 2. Particle Swarm Optimization (PSO) for Fuzzy Membership Bounds at tau = 0.50
+pso_optimizer = PSOFuzzyOptimizer(fixed_tau=0.50, n_particles=30, n_iters=60, seed=42)
+pso_fuzzy_engine, pso_tau, pso_history, pso_best_fit = pso_optimizer.optimize(
+    p_resnet_val, p_dense_val, y_val
+)
 ```
+
+#### What `PSOFuzzyOptimizer` Adds:
+- **7-Parameter Swarm Search at $\tau = 0.50$**: Optimizes `[l_a, l_width, m_peak, m_left_w, m_right_w, h_b, h_width]` across 30 particles and 60 iterations with linearly decaying inertia ($0.75 \to 0.40$). Using widths instead of raw endpoints guarantees non-overlapping/well-ordered fuzzy curves for every particle.
+- **Zero-Leakage Validation Fitness**: Maximizes $0.60 \times \text{F1}_{\text{val}} + 0.40 \times \text{ROC-AUC}_{\text{val}}$ strictly on validation probabilities—never on the test set—and seeds Particle 0 with the baseline defaults.
+- **Artifact Persistence**: Saves the tuned bounds and `tau` to `./pso_fuzzy_config.json` so Sections 11 and 13 reuse the exact optimized configuration.
 
 #### Exhaustive Line-by-Line Breakdown:
 1. **`class FuzzyFusionEngine:`**
@@ -1657,43 +1637,37 @@ from torchvision import transforms, models
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# 1. Image Preprocessing
+# 1. Image Preprocessing (matches training CLAHE pipeline)
 eval_transform = transforms.Compose([
     transforms.Resize((224, 224)),
+    RadiographicCLAHE(clip_limit=2.0, tile_grid_size=(8, 8)),
     transforms.ToTensor(),
     transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
 ])
 
-# Standalone Fuzzy Inference Engine
+# PSO-Tuned Standalone Fuzzy Inference Engine (auto-loads pso_fuzzy_config.json if available)
 class StandaloneFuzzy:
-    def __init__(self):
+    def __init__(self, low_bounds=(0.15, 0.40), med_bounds=(0.25, 0.50, 0.75), high_bounds=(0.60, 0.85)):
+        self.l_a, self.l_b = low_bounds
+        self.m_a, self.m_b, self.m_c = med_bounds
+        self.h_a, self.h_b = high_bounds
         self.y = np.linspace(0.0, 1.0, 101)
-        self.out_l = np.clip((0.40 - self.y)/0.25, 0.0, 1.0); self.out_l[self.y<=0.15] = 1.0; self.out_l[self.y>=0.40] = 0.0
-        self.out_m = np.clip(np.maximum(0.0, np.minimum((self.y-0.25)/0.25, (0.75-self.y)/0.25)), 0.0, 1.0)
-        self.out_h = np.clip((self.y-0.60)/0.25, 0.0, 1.0); self.out_h[self.y>=0.85] = 1.0; self.out_h[self.y<=0.60] = 0.0
+        self.out_l = np.clip((self.l_b - self.y) / (self.l_b - self.l_a + 1e-9), 0.0, 1.0)
+        self.out_l[self.y <= self.l_a] = 1.0; self.out_l[self.y >= self.l_b] = 0.0
+        self.out_m = np.clip(np.maximum(0.0, np.minimum((self.y - self.m_a) / (self.m_b - self.m_a + 1e-9), (self.m_c - self.y) / (self.m_c - self.m_b + 1e-9))), 0.0, 1.0)
+        self.out_h = np.clip((self.y - self.h_a) / (self.h_b - self.h_a + 1e-9), 0.0, 1.0)
+        self.out_h[self.y >= self.h_b] = 1.0; self.out_h[self.y <= self.h_a] = 0.0
+    ...
 
-    def predict(self, p1, p2):
-        l1, m1, h1 = self._fuzz(p1)
-        l2, m2, h2 = self._fuzz(p2)
-        w = [min(l1,l2), min(l1,m2), min(l1,h2), min(m1,l2), min(m1,m2), min(m1,h2), min(h1,l2), min(h1,m2), min(h1,h2)]
-        agg = np.maximum.reduce([
-            np.minimum(max(w[0],w[1],w[3]), self.out_l),
-            np.minimum(max(w[2],w[4],w[6]), self.out_m),
-            np.minimum(max(w[5],w[7],w[8]), self.out_h)
-        ])
-        den = np.sum(agg)
-        return float(np.sum(agg * self.y) / (den + 1e-9)) if den > 1e-7 else float(0.5*(p1+p2))
-
-    def _fuzz(self, x):
-        l = max(0.0, min(1.0, (0.40-x)/0.25)) if x > 0.15 else 1.0
-        if x >= 0.40: l = 0.0
-        m = max(0.0, min((x-0.25)/0.25, (0.75-x)/0.25))
-        h = max(0.0, min(1.0, (x-0.60)/0.25)) if x < 0.85 else 1.0
-        if x <= 0.60: h = 0.0
-        return l, m, h
-
-fuzzy_engine = StandaloneFuzzy()
-best_tau = 0.30
+pso_cfg_path = next((p for p in ["./pso_fuzzy_config.json", "/content/drive/MyDrive/Osteoporosis_Models/pso_fuzzy_config.json"] if os.path.exists(p)), None)
+if pso_cfg_path:
+    with open(pso_cfg_path, "r") as f:
+        _cfg = json.load(f)
+    fuzzy_engine = StandaloneFuzzy(_cfg["low_bounds"], _cfg["med_bounds"], _cfg["high_bounds"])
+    best_tau = float(_cfg["tau"])
+else:
+    fuzzy_engine = StandaloneFuzzy()
+    best_tau = 0.50
 
 # Interactive File Upload Widget
 print("\n📸 Click 'Choose Files' to upload a new Knee X-Ray:")
@@ -1770,7 +1744,10 @@ else:
 5. **`p_den = float(torch.softmax(densenet_model(tensor), dim=1)[0, 1].cpu().item())`**
    - **What it does**: Runs the same forward pass through DenseNet-201 and extracts its predicted osteoporosis probability.
 
-6. **`p_fuz = fuzzy_engine.predict(p_res, p_den)`**
+6. **`cam_res, p_res = gcam_res.generate(tensor, class_idx=1)`** & **`cam_den, p_den = gcam_den.generate(tensor, class_idx=1)`**
+   - **What it does**: Runs forward + backward passes through ResNet-101 (`layer4[-1]`) and DenseNet-201 (`features.norm5`) to extract both predicted osteoporosis probabilities and spatial **Grad-CAM heatmaps**, which are plotted side-by-side alongside the CLAHE input and PSO-Fuzzy confidence bar chart.
+
+7. **`p_fuz = fuzzy_engine.predict(p_res, p_den)`**
    - **What it does**: Passes both probabilities into the 9-rule Mamdani Fuzzy Inference Engine and defuzzifies to obtain the final consensus probability $P_{\text{final}}$.
 
 7. **`diagnosis = "OSTEOPOROSIS" if p_fuz >= best_tau else "NORMAL"`**

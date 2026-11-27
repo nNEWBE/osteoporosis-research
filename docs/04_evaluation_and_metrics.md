@@ -48,7 +48,8 @@ To empirically validate the contribution of the Fuzzy Fusion layer, every experi
 | **Standalone DenseNet-201** | Feature extraction focusing on dense trabecular micro-texture | Single model softmax probability |
 | **Simple Probability Average** | Classical baseline ensemble: $P_{\text{avg}} = 0.5 \cdot P_{\text{Res}} + 0.5 \cdot P_{\text{Dense}}$ | Linear arithmetic mean |
 | **Weighted Average** | Optimal linear combination: $P_{\text{w}} = w_1 P_{\text{Res}} + (1-w_1) P_{\text{Dense}}$ | Tuned on validation ROC |
-| **Fuzzy Logic Fusion (Proposed)** | 9-rule Mamdani FIS with Centroid defuzzification | Non-linear linguistic inference |
+| **Fuzzy Logic Fusion (Baseline)** | 9-rule Mamdani FIS with manual bounds and Centroid defuzzification | Non-linear linguistic inference |
+| **PSO-Fuzzy Fusion (Proposed)** | 9-rule Mamdani FIS with validation-tuned PSO membership bounds & $\tau^*$ | Swarm-optimized non-linear inference |
 
 ### Standard Reporting Table Template for Paper
 ```
