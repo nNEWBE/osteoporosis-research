@@ -1482,5 +1482,35 @@ else:
         json.dump(nb, f, indent=2)
     print(f"Successfully generated {out_path}")
 
+    # Generate ResNet-152 + DenseNet-201 variant with identical pipeline
+    import copy
+    nb_152 = copy.deepcopy(nb)
+    nb_152["metadata"]["colab"]["name"] = "Osteoporosis_ResNet152_DenseNet201_Fuzzy_Fusion_Colab.ipynb"
+    replacements = [
+        ("ResNet101", "ResNet152"),
+        ("ResNet-101", "ResNet-152"),
+        ("resnet101", "resnet152"),
+        ('train_backbone("densenet201"', 'train_backbone("densenet201_r152"'),
+        ("best_densenet201.pth", "best_densenet201_r152.pth"),
+        ("pso_fuzzy_config.json", "pso_fuzzy_config_r152.json"),
+        ("benchmark_results.json", "benchmark_results_r152.json"),
+        ("publication_figures.png", "publication_figures_r152.png"),
+        ("gradcam_explainability.png", "gradcam_explainability_r152.png"),
+        ("Osteoporosis_Models", "Osteoporosis_Models_ResNet152"),
+        ("osteoporosis_experiment_artifacts", "osteoporosis_resnet152_experiment_artifacts"),
+    ]
+    for cell in nb_152["cells"]:
+        new_src = []
+        for line in cell["source"]:
+            for old, new in replacements:
+                line = line.replace(old, new)
+            new_src.append(line)
+        cell["source"] = new_src
+
+    out_152 = "Osteoporosis_ResNet152_DenseNet201_Fuzzy_Fusion_Colab.ipynb"
+    with open(out_152, "w", encoding="utf-8") as f:
+        json.dump(nb_152, f, indent=2)
+    print(f"Successfully generated {out_152}")
+
 if __name__ == "__main__":
     build_colab_notebook()
