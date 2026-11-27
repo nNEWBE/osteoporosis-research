@@ -108,36 +108,65 @@ else:
     # SECTION 2: DATASET UPLOAD / MOUNT (AUTO-DETECTION)
     # -------------------------------------------------------------
     add_md("""## 2. Dataset Auto-Detection & Extraction
-Automatically finds and extracts **any** uploaded `.zip` file (e.g., `OS Collected Data.zip`) and locates the `Normal` and `Osteoporosis` folders.""")
+Automatically finds and extracts your dataset `.zip` (e.g., `OS Collected Data.zip`) from either the **Colab local files pane** or **Google Drive (`My Drive`)**, and locates the `Normal` and `Osteoporosis` folders.""")
 
     add_code("""import glob
 import zipfile
 
-# 1. Auto-discover and extract ANY uploaded zip file in Colab
-zip_files = glob.glob("*.zip")
-if zip_files:
-    for zf in zip_files:
-        print(f"--> Detected archive: {zf}. Unzipping...")
-        with zipfile.ZipFile(zf, 'r') as zip_ref:
-            zip_ref.extractall(".")
-    print("Extraction complete!")
-else:
-    print("No .zip file found in current directory. Checking existing folders...")
-
-# 2. Smart recursive locator for 'Normal' and 'Osteoporosis' subfolders
 def locate_dataset_dir(root=".") -> str:
     for dirpath, dirnames, _ in os.walk(root):
+        if "/drive/" in dirpath.replace("\\\\", "/") and root == ".":
+            continue
         lower_dirs = [d.lower() for d in dirnames]
         if "normal" in lower_dirs and "osteoporosis" in lower_dirs:
             return dirpath
     return None
 
+def extract_dataset_zips(zip_paths):
+    for zf in zip_paths:
+        if "osteoporosis_experiment_artifacts" in os.path.basename(zf).lower():
+            continue
+        try:
+            with zipfile.ZipFile(zf, 'r') as zip_ref:
+                names_lower = [n.lower() for n in zip_ref.namelist()]
+                has_classes = any("normal/" in n for n in names_lower) and any("osteoporosis/" in n for n in names_lower)
+                if has_classes or "os collected data" in os.path.basename(zf).lower():
+                    print(f"--> Detected dataset archive: {zf}. Unzipping to Colab local disk...")
+                    zip_ref.extractall(".")
+                    print("Extraction complete!")
+                    return True
+        except Exception as e:
+            print(f"Skipping {zf}: {e}")
+    return False
+
 DATA_DIR = locate_dataset_dir(".")
+
+# 1. Check local Colab directory for .zip files
+if DATA_DIR is None:
+    local_zips = sorted(glob.glob("*.zip"))
+    if local_zips:
+        extract_dataset_zips(local_zips)
+        DATA_DIR = locate_dataset_dir(".")
+
+# 2. If not in local Colab directory, mount Google Drive and check My Drive
+if DATA_DIR is None:
+    print("No dataset found in local Colab storage. Checking Google Drive...")
+    try:
+        from google.colab import drive
+        drive.mount('/content/drive')
+        drive_root = "/content/drive/MyDrive"
+        drive_zips = sorted(glob.glob(os.path.join(drive_root, "*.zip")) + glob.glob(os.path.join(drive_root, "*", "*.zip")))
+        if not extract_dataset_zips(drive_zips):
+            DATA_DIR = locate_dataset_dir(drive_root)
+        else:
+            DATA_DIR = locate_dataset_dir(".")
+    except Exception as e:
+        print(f"Google Drive check skipped/failed: {e}")
 
 if DATA_DIR is None:
     raise FileNotFoundError(
         "Could not locate 'Normal' and 'Osteoporosis' folders! "
-        "Please make sure your zip file (e.g. 'OS Collected Data.zip') is uploaded to the Colab files pane."
+        "Please make sure 'OS Collected Data.zip' is in Google Drive (My Drive) or uploaded to the Colab files pane."
     )
 
 print(f"Dataset successfully located at: '{DATA_DIR}'")
