@@ -56,10 +56,9 @@ Rather than relying on naive linear weighting or simple probability averaging, t
 Plain knee radiographs collected across heterogeneous imaging devices vary widely in aspect ratio (`h/w` from `0.82` up to `3.10`), exposure levels, and dark scanner margins. Before feature extraction, the notebook pipeline applies two deterministic preprocessing stages:
 
 1. **Knee-Joint ROI Extraction (`KneeJointROIExtractor`)**:
-   - Trims dark scanner borders using an adaptive foreground mask (`gray > max(12.0, percentile(gray, 20))`) with a 45% minimum-span safety guard.
-   - On tall standing radiographs (`h > 1.25 * w`), computes smoothed horizontal bone-edge/intensity energy across the central 25%–75% vertical band to locate the knee joint center and crops an aspect-preserving square ROI (`crop_side = min(fg_h, 1.05 * fg_w)`). This prevents vertical trabecular squashing when resizing to $224 \times 224$.
-2. **Luminance-Only CLAHE (`RadiographicCLAHE`)**:
-   - After resizing the ROI to $224 \times 224$, converts `RGB` to `CIELAB` (`LAB`), applies CLAHE (`clipLimit=2.0`, `tileGridSize=(8, 8)`) strictly to the `L` channel, and merges back to `RGB` identically across **train, validation, test, and inference** splits.
+   - Trims uniform black/white scanner margins (`std > 4.0`, `mean ∈ (10, 245)`) with a 60% minimum-span safety guard, preserving full distal-femur, knee-joint, and proximal-tibia cortical bone cues.
+2. **Density-Preserving Blended CLAHE (`RadiographicCLAHE`)**:
+   - After resizing to $224 \times 224$, converts `RGB` to `CIELAB` (`LAB`), computes gentle CLAHE (`clipLimit=1.0`, `tileGridSize=(8, 8)`) on the `L` channel, and blends `20% CLAHE + 80% original` (`cv2.addWeighted`) identically across **train, validation, test, and inference** splits so trabecular contrast is sharpened without washing out bone mineral radiodensity.
 - **Why CLAHE over Alternatives**:
   - *Global Histogram Equalization* remaps intensities globally and tends to wash out mid-tones or blow out dense cortical bone due to large dark radiograph backgrounds.
   - *Sharpening* amplifies high-frequency noise and JPEG compression artifacts that can mislead DenseNet-201 micro-texture layers.
@@ -170,26 +169,25 @@ $$\hat{Y} = \begin{cases} \text{Osteoporosis} & P_{\text{final}} \ge \tau \\ \te
 
 ---
 
-### 3.6 Particle Swarm Optimization (PSO) of Membership Bounds
+### 3.6 Particle Swarm Optimization (PSO) of Membership Bounds, Softmax Temp & Threshold
 
-While manual triangular/trapezoidal bounds provide a strong baseline, fixed membership curves may be suboptimal for calibrated probabilities produced after CLAHE preprocessing. In the notebook pipeline (`PSOFuzzyOptimizer`), **Particle Swarm Optimization (PSO)** automatically tunes the 7 membership boundary parameters strictly on the **validation set** (zero test-set leakage) at fixed decision threshold $\tau = 0.50$.
+In the notebook pipeline (`PSOFuzzyOptimizer`), **Particle Swarm Optimization (PSO)** tunes the 7 membership boundary parameters, Softmax temperature $\gamma$, and clinical decision threshold $\tau$ strictly on the **validation set** (zero test-set leakage).
 
-1. **7-Dimensional Monotonic Particle Parameterization**:
-   Each particle encodes $\mathbf{x} = [l_a,\, l_w,\, m_b,\, m_{wl},\, m_{wr},\, h_b,\, h_w]^\top$ within bounded ranges:
-   - `low_bounds` $= (l_a,\, \min(0.65,\, l_a + l_w))$, with $l_a \in [0.05, 0.25],\; l_w \in [0.15, 0.35]$
-   - `med_bounds` $= (\max(0.05,\, m_b - m_{wl}),\, m_b,\, \min(0.95,\, m_b + m_{wr}))$, with $m_b \in [0.35, 0.65],\; m_{wl}, m_{wr} \in [0.15, 0.35]$
-   - `high_bounds` $= (\max(0.35,\, h_b - h_w),\, h_b)$, with $h_b \in [0.75, 0.95],\; h_w \in [0.15, 0.35]$
-   - Fixed clinical threshold $\tau = 0.50$
+1. **8-Dimensional Overlapping Particle Parameterization**:
+   Each particle encodes $\mathbf{x} = [l_a,\, l_w,\, m_b,\, m_w,\, h_b,\, h_w,\, \gamma,\, \tau]^\top$ within bounded ranges:
+   - `low_bounds` $= (l_a,\, \min(0.65,\, \max(l_a + l_w,\, m_b)))$
+   - `med_bounds` $= (\max(0.05,\, m_b - m_w),\, m_b,\, \min(0.95,\, m_b + m_w))$, with $m_b \in [0.40, 0.60]$
+   - `high_bounds` $= (\max(0.35,\, \min(h_b - h_w,\, m_b)),\, h_b)$
+   - Softmax temperature $\gamma \in [3.0, 8.0]$ and decision threshold $\tau \in [0.25, 0.55]$
 
-   Parameterizing via non-negative widths guarantees every particle decodes into valid, non-degenerate, properly ordered membership functions. Particle 0 is seeded with the baseline defaults so PSO is guaranteed to match or exceed baseline validation fitness.
+   Symmetric `med` bounds and overlap constraints ($l_b \ge m_b$ and $h_a \le m_b$) guarantee strictly monotonic defuzzification across $[0, 1]$. Centroid outputs are min-max normalized using the exact `Low`/`High` endpoint centroids $(c_{\min}, c_{\max})$ before Softmax so confident Normal and Osteoporosis cases calibrate cleanly toward `0%` and `100%`.
 
 2. **Composite Validation Fitness Objective**:
-   To balance thresholded classification quality with probability ranking calibration, each particle maximizes:
-   $$\mathcal{J}(\mathbf{x}) = 0.60 \cdot \text{F1}_{\text{val}}(\tau) + 0.40 \cdot \text{ROC-AUC}_{\text{val}}$$
+   $$\mathcal{J}(\mathbf{x}) = 0.50 \cdot \text{F1}_{\text{val}}(\tau) + 0.30 \cdot \text{ROC-AUC}_{\text{val}} + 0.20 \cdot \text{Sensitivity}_{\text{val}}(\tau) - 0.25 \cdot \text{Brier}_{\text{val}}$$
 
 3. **Swarm Dynamics**:
-   - **Swarm configuration**: $30$ particles, $60$ iterations (`seed=42`), cognitive/social coefficients $c_1 = c_2 = 1.5$, velocity clamping $v_{\max} = 0.20\,(\text{ub} - \text{lb})$, and linearly decaying inertia $w(t) = 0.75 - 0.35 \cdot \frac{t}{T-1}$.
-   - **Persistence**: Tuned parameters (`low_bounds`, `med_bounds`, `high_bounds`, `tau`, and `val_fitness`) are exported to `pso_fuzzy_config.json` and backed up to Google Drive for consistent inference.
+   - **Swarm configuration**: $35$ particles, $70$ iterations (`seed=42`), $c_1 = c_2 = 1.5$, velocity clamping $v_{\max} = 0.20\,(\text{ub} - \text{lb})$, and linearly decaying inertia $w(t) = 0.75 - 0.35 \cdot \frac{t}{T-1}$.
+   - **Persistence**: Tuned parameters (`low_bounds`, `med_bounds`, `high_bounds`, `softmax_temp`, `tau`, and `val_fitness`) are exported to `pso_fuzzy_config.json` (or `pso_fuzzy_config_r152.json`).
 
 ---
 

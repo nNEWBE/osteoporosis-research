@@ -36,9 +36,9 @@ This document provides a fast, high-level summary of the clinical motivation, en
        └── Train DenseNet-201 (20 epochs) > Save weights & predictions ──> Purge GPU memory
                  │
                  ▼
-  [ 6. PSO -> Fuzzy Fusion -> Softmax ] ── Runs 30-particle PSO on val set (7 bounds + temp γ)
-                 │                         9-rule Mamdani FIS + Centroid on Normal & Osteo
-                 │                         Softmax(γ·[f_Normal, f_Osteo]) at τ = 0.50
+  [ 6. PSO -> Fuzzy Fusion -> Softmax ] ── Runs 35-particle PSO on val set (bounds + temp γ + τ)
+                 │                         9-rule Mamdani FIS + Centroid on Osteoporosis channel
+                 │                         Softmax(γ·[1 - f_Osteo, f_Osteo]) at tuned τ*
                  │
                  ▼
   [ 7. Test Set Benchmarking ] ───── Evaluates 5 models on 112 unseen images
