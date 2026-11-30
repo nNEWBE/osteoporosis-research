@@ -47,18 +47,18 @@ def build_colab_notebook():
     # -------------------------------------------------------------
     # HEADER & MOTIVATION
     # -------------------------------------------------------------
-    add_md("""# Hybrid ResNet101 + DenseNet201 Fuzzy Fusion for Knee Osteoporosis Detection
+    add_md("""# Hybrid ResNet101 + DenseNet201 + ConvNeXt-Small PSO-Fuzzy Framework for Knee Osteoporosis Detection
 ### *Compatible with Kaggle GPU (T4 / P100) & Google Colab Free Tier*
 
 ---
 
 ### Project Abstract & Objectives
-This research notebook implements an end-to-end deep learning and fuzzy logic ensemble framework for automated binary classification of knee radiographs into **Normal** and **Osteoporosis** states:
-1. **Dual-Backbone Feature Extraction**: Pretrained **ResNet-101** (macro-cortical bone structure) and **DenseNet-201** (trabecular micro-texture).
-2. **Data Integrity Audit**: Cryptographic MD5 hash verification to detect intra-class duplicate files and cross-class contradictory label noise, eliminating optimistic reporting bias and test-set data leakage.
-3. **ROI + Density-Preserving CLAHE**: Border-clean knee ROI extraction paired with gentle luminance CLAHE (`20%` blend).
-4. **PSO → Fuzzy Fusion → Softmax**: Particle Swarm Optimization tunes the 9-rule Mamdani fuzzy system, Softmax temperature, and threshold on validation probabilities.
-5. **Statistical Rigor & Explainability**: Reports **Accuracy, Sensitivity, Specificity, Precision, F1-Score, ROC-AUC**, **95% Bootstrap CIs (1,000 iterations)**, and **Grad-CAM** bone heatmaps.""")
+This research notebook implements an end-to-end 3-backbone deep learning, PSO-weighted Mamdani fuzzy ensemble, and Explainable AI (XAI) framework for binary classification of knee radiographs (**Normal** vs **Osteoporosis**):
+1. **Triple-Architecture Feature Extraction**: Pretrained **ResNet-101** (macro-cortical bone structure), **DenseNet-201** (trabecular micro-texture), and **ConvNeXt-Small** (`7x7` spatial context) with `LayerNorm + GELU` heads and two-stage discriminative fine-tuning (`288x288` + `2x TTA`).
+2. **Cryptographic & Perceptual Audit**: Eliminates MD5 duplicates, MD5 contradictory twins, and perceptual cross-class near-duplicate contradictions (`corr >= 0.980`).
+3. **Aspect-Preserving ROI + Scanner-Balanced CLAHE**: Connected-component border/marker removal + `PadToSquare` letterbox + LAB CLAHE (`clipLimit=2.0`, `65%` blend) pre-cached locally.
+4. **PSO → 27-Rule Fuzzy Fusion → Softmax**: Particle Swarm Optimization tunes membership boundaries, backbone reliability weights, Softmax temperature, and threshold on validation probabilities.
+5. **Comprehensive Explainable AI (XAI)**: Generates **Grad-CAM++**, **SmoothGrad** trabecular attribution, **Anatomical Joint-Core Focus %**, **Top-20% Occlusion Faithfulness**, and **Fired Fuzzy Rule Traces**.""")
 
     # -------------------------------------------------------------
     # SECTION 1: HARDWARE & ENVIRONMENT
@@ -70,6 +70,7 @@ This research notebook implements an end-to-end deep learning and fuzzy logic en
     add_code("""import os
 import sys
 import gc
+import csv
 import time
 import json
 import random
@@ -78,24 +79,34 @@ from typing import Dict, List, Tuple, Optional
 
 import numpy as np
 import matplotlib.pyplot as plt
-from PIL import Image
+from PIL import Image, ImageOps
 try:
     import cv2
 except ImportError:
     import subprocess
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "opencv-python-headless"])
     import cv2
+cv2.setNumThreads(0)
 
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms, models
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.amp import autocast, GradScaler
 
-IS_KAGGLE = os.path.exists("/kaggle/input")
-IS_COLAB = ("google.colab" in sys.modules) or os.path.exists("/content/sample_data")
+def seed_everything(seed: int = 42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+seed_everything(42)
+
+IS_KAGGLE = os.path.exists("/kaggle/input") or bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE"))
+IS_COLAB = (not IS_KAGGLE) and (("google.colab" in sys.modules) or os.path.exists("/content/sample_data"))
 ENV_NAME = "Kaggle" if IS_KAGGLE else ("Google Colab" if IS_COLAB else "Local")
 
 # Device setup
@@ -200,10 +211,12 @@ Naively splitting the raw dataset leads to severe data leakage because:
 
 This section runs an automated audit, removes contradictory and duplicate files, and creates an honest 70/15/15 stratified split.""")
 
-    add_code("""def compute_file_md5(file_path: str) -> str:
+    add_code("""from concurrent.futures import ThreadPoolExecutor
+
+def compute_file_md5(file_path: str) -> str:
     hasher = hashlib.md5()
     with open(file_path, 'rb') as f:
-        while chunk := f.read(65536):
+        while chunk := f.read(262144):
             hasher.update(chunk)
     return hasher.hexdigest()
 
@@ -214,6 +227,7 @@ def audit_and_prepare_manifests(
     val_ratio: float = 0.15,
     seed: int = 42
 ) -> Dict[str, List[Tuple[str, int, str]]]:
+    t_audit = time.time()
     os.makedirs(output_dir, exist_ok=True)
     random.seed(seed)
 
@@ -223,35 +237,60 @@ def audit_and_prepare_manifests(
     if not os.path.exists(normal_dir) or not os.path.exists(osteo_dir):
         raise FileNotFoundError(f"Expected 'Normal' and 'Osteoporosis' subfolders inside: {data_dir}")
 
+    norm_files = [os.path.join(normal_dir, f) for f in sorted(os.listdir(normal_dir)) if os.path.isfile(os.path.join(normal_dir, f))]
+    ost_files = [os.path.join(osteo_dir, f) for f in sorted(os.listdir(osteo_dir)) if os.path.isfile(os.path.join(osteo_dir, f))]
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        norm_md5s = list(pool.map(compute_file_md5, norm_files))
+        ost_md5s = list(pool.map(compute_file_md5, ost_files))
+
     normal_hashes = {}
-    for f in sorted(os.listdir(normal_dir)):
-        fp = os.path.join(normal_dir, f)
-        if os.path.isfile(fp):
-            normal_hashes.setdefault(compute_file_md5(fp), []).append(fp)
+    for fp, h in zip(norm_files, norm_md5s):
+        normal_hashes.setdefault(h, []).append(fp)
 
     osteo_hashes = {}
-    for f in sorted(os.listdir(osteo_dir)):
-        fp = os.path.join(osteo_dir, f)
-        if os.path.isfile(fp):
-            osteo_hashes.setdefault(compute_file_md5(fp), []).append(fp)
+    for fp, h in zip(ost_files, ost_md5s):
+        osteo_hashes.setdefault(h, []).append(fp)
 
     contradictory = sorted(list(set(normal_hashes.keys()) & set(osteo_hashes.keys())))
 
     print("=" * 75)
     print("DATASET INTEGRITY AUDIT REPORT")
     print("=" * 75)
-    print(f"Normal Raw Files:       {sum(len(v) for v in normal_hashes.values())} across {len(normal_hashes)} unique hashes")
-    print(f"Osteoporosis Raw Files: {sum(len(v) for v in osteo_hashes.values())} across {len(osteo_hashes)} unique hashes")
+    print(f"Normal Raw Files:       {len(norm_files)} across {len(normal_hashes)} unique hashes")
+    print(f"Osteoporosis Raw Files: {len(ost_files)} across {len(osteo_hashes)} unique hashes")
     print(f"Contradictory Hashes:   {len(contradictory)} (identical images labeled in BOTH classes)")
 
-    # Exclude contradictory hashes and pick 1 unique file per hash
+    # Exclude MD5 contradictory hashes and pick 1 unique file per hash
     valid_normal_hashes = set(normal_hashes.keys()) - set(contradictory)
     valid_osteo_hashes = set(osteo_hashes.keys()) - set(contradictory)
 
-    clean_normal = [(normal_hashes[h][0], 0, "Normal") for h in sorted(valid_normal_hashes)]
-    clean_osteo = [(osteo_hashes[h][0], 1, "Osteoporosis") for h in sorted(valid_osteo_hashes)]
+    md5_items = (
+        [(normal_hashes[h][0], 0, "Normal") for h in sorted(valid_normal_hashes)]
+        + [(osteo_hashes[h][0], 1, "Osteoporosis") for h in sorted(valid_osteo_hashes)]
+    )
 
-    print(f"Pristine Unique Images: {len(clean_normal)} Normal | {len(clean_osteo)} Osteoporosis (Total: {len(clean_normal)+len(clean_osteo)})")
+    # Fast parallel 64x64 perceptual cross-class twin check
+    def _direct_sig(fp: str) -> np.ndarray:
+        with Image.open(fp) as im:
+            g = np.asarray(im.convert("L").resize((64, 64), Image.BILINEAR), dtype=np.float32).ravel()
+        g = (g - g.mean()) / (g.std() + 1e-6)
+        return g / (np.linalg.norm(g) + 1e-9)
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        sigs = np.stack(list(pool.map(_direct_sig, [fp for fp, _, _ in md5_items])))
+
+    sim_mat = sigs @ sigs.T
+    lbl_arr = np.array([lbl for _, lbl, _ in md5_items])
+    opp_mask = (lbl_arr[:, None] != lbl_arr[None, :])
+    max_opp_sim = np.max(np.where(opp_mask, sim_mat, -1.0), axis=1)
+
+    perceptual_drop_idx = set(np.where(max_opp_sim >= 0.975)[0].tolist())
+    clean_normal = [md5_items[i] for i in range(len(md5_items)) if md5_items[i][1] == 0 and i not in perceptual_drop_idx]
+    clean_osteo = [md5_items[i] for i in range(len(md5_items)) if md5_items[i][1] == 1 and i not in perceptual_drop_idx]
+
+    print(f"Perceptual Cross-Class Twins Removed (corr >= 0.975): {len(perceptual_drop_idx)} images")
+    print(f"Pristine Unique Images: {len(clean_normal)} Normal | {len(clean_osteo)} Osteoporosis (Total: {len(clean_normal)+len(clean_osteo)}) | Audit time: {time.time()-t_audit:.1f}s")
 
     random.shuffle(clean_normal)
     random.shuffle(clean_osteo)
@@ -280,6 +319,10 @@ def audit_and_prepare_manifests(
         n_pos = sum(1 for _, l, _ in s_data if l == 1)
         n_neg = sum(1 for _, l, _ in s_data if l == 0)
         print(f"Split {name.upper():<6} -> Total: {len(s_data):4d} | Normal (0): {n_neg:4d} | Osteo (1): {n_pos:4d}")
+        with open(os.path.join(output_dir, f"{name}.csv"), "w", newline="", encoding="utf-8") as cf:
+            writer = csv.writer(cf)
+            writer.writerow(["filepath", "label", "class_name"])
+            writer.writerows(s_data)
     print("=" * 75)
     return splits
 
@@ -287,45 +330,67 @@ splits = audit_and_prepare_manifests(DATA_DIR)
 """)
 
     # -------------------------------------------------------------
-    # SECTION 4: DATA LOADERS, ROI EXTRACTION, CLAHE & AUGMENTATION
+    # SECTION 4: DATA LOADERS, ASPECT-PRESERVING ROI, CLAHE & CACHE
     # -------------------------------------------------------------
-    add_md("""## 4. PyTorch DataLoaders with Border-Clean ROI, Density-Preserving CLAHE & Augmentations
-1. **ROI Extraction (`KneeJointROIExtractor`)**: Trims uniform black/white scanner borders while keeping the full distal-femur, knee-joint, and proximal-tibia bone structure intact (preserving cortical thinning cues).
-2. **Density-Preserving CLAHE (`RadiographicCLAHE`)**: Applies gentle blended CLAHE (`clip_limit=1.0`, `tile_grid_size=(8, 8)`, `20% CLAHE + 80% original`) on the LAB luminance (`L`) channel across all splits so trabecular contrast is enhanced without washing out bone mineral opacity.
-3. **Augmentations**: Geometric/photometric augmentations (Flip, Rotation, ColorJitter, Affine) are applied **only to the training set**.""")
+    add_md("""## 4. PyTorch DataLoaders with Aspect-Preserving ROI, Scanner-Balanced CLAHE & Local Cache
+1. **Connected-Component ROI (`KneeJointROIExtractor`)**: Removes outer black scanner borders and small isolated corner markers (`L`, `R`, scanner dots) using connected-component filtering before tight anatomical cropping.
+2. **Aspect-Preserving Letterbox (`PadToSquare`)**: Pads tall (`1:2`) and wide radiographs symmetrically to `1:1` before resizing to `288x288`, preventing vertical/horizontal bone compression artifacts.
+3. **Scanner-Normalized CLAHE (`RadiographicCLAHE`)**: Equalizes dark `.jpg` vs bright `.png` exposure gaps (`clip_limit=2.0`, `65%` CLAHE blend) and pre-caches processed PNGs to `/tmp/.roi_cache` for fast GPU feeding.""")
 
-    add_code("""class KneeJointROIExtractor:
-    \"\"\"Trims dark lateral air/scanner margins relative to central bone intensity.\"\"\"
-    def __init__(self, min_keep_w: float = 0.55, min_keep_h: float = 0.60):
-        self.min_keep_w = min_keep_w
-        self.min_keep_h = min_keep_h
+    add_code("""IMG_SIZE = 288
+
+class KneeJointROIExtractor:
+    \"\"\"Removes dark scanner borders and tiny isolated corner markers via connected components.\"\"\"
+    def __init__(self, min_area_ratio: float = 0.015, pad_px: int = 6):
+        self.min_area_ratio = min_area_ratio
+        self.pad_px = pad_px
 
     def __call__(self, img: Image.Image) -> Image.Image:
-        gray = np.asarray(img.convert("L"), dtype=np.float32)
+        gray = np.asarray(img.convert("L"), dtype=np.uint8)
         h, w = gray.shape
         if h < 32 or w < 32:
             return img
 
-        c_mean = float(gray[:, int(0.30 * w):max(int(0.30 * w) + 1, int(0.70 * w))].mean())
-        col_thresh = max(18.0, 0.28 * c_mean)
-        col_valid = (gray.std(axis=0) > 6.0) & (gray.mean(axis=0) > col_thresh) & (gray.mean(axis=0) < 245.0)
-        row_valid = (gray.std(axis=1) > 4.0) & (gray.mean(axis=1) > 12.0) & (gray.mean(axis=1) < 245.0)
-        xs, ys = np.where(col_valid)[0], np.where(row_valid)[0]
-        x0 = int(xs[0]) if len(xs) > 0 else 0
-        x1 = int(xs[-1]) + 1 if len(xs) > 0 else w
-        y0 = int(ys[0]) if len(ys) > 0 else 0
-        y1 = int(ys[-1]) + 1 if len(ys) > 0 else h
+        fg = ((gray > 18) & (gray < 252)).astype(np.uint8)
+        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+        min_area = max(32.0, self.min_area_ratio * h * w)
+        valid_ids = [i for i in range(1, n_lbl) if stats[i, cv2.CC_STAT_AREA] >= min_area]
 
-        if (x1 - x0) < self.min_keep_w * w:
-            x0, x1 = 0, w
-        if (y1 - y0) < self.min_keep_h * h:
-            y0, y1 = 0, h
+        if valid_ids:
+            x0 = max(0, min(int(stats[i, cv2.CC_STAT_LEFT]) for i in valid_ids) - self.pad_px)
+            y0 = max(0, min(int(stats[i, cv2.CC_STAT_TOP]) for i in valid_ids) - self.pad_px)
+            x1 = min(w, max(int(stats[i, cv2.CC_STAT_LEFT] + stats[i, cv2.CC_STAT_WIDTH]) for i in valid_ids) + self.pad_px)
+            y1 = min(h, max(int(stats[i, cv2.CC_STAT_TOP] + stats[i, cv2.CC_STAT_HEIGHT]) for i in valid_ids) + self.pad_px)
+        else:
+            ys, xs = np.where(fg > 0)
+            if len(xs) == 0 or len(ys) == 0:
+                return img
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
 
+        if (x1 - x0) < 0.20 * w or (y1 - y0) < 0.30 * h:
+            return img
         return img.crop((x0, y0, x1, y1))
 
+class PadToSquare:
+    \"\"\"Letterboxes radiograph to 1:1 square using border median intensity so bone geometry is never squashed.\"\"\"
+    def __call__(self, img: Image.Image) -> Image.Image:
+        w, h = img.size
+        if w == h:
+            return img
+        arr = np.asarray(img)
+        border_vals = np.concatenate([arr[0, :].ravel(), arr[-1, :].ravel(), arr[:, 0].ravel(), arr[:, -1].ravel()])
+        fill_val = int(np.clip(np.median(border_vals), 0, 40))
+        side = max(w, h)
+        pad_l = (side - w) // 2
+        pad_t = (side - h) // 2
+        pad_r = side - w - pad_l
+        pad_b = side - h - pad_t
+        return ImageOps.expand(img, border=(pad_l, pad_t, pad_r, pad_b), fill=(fill_val, fill_val, fill_val))
+
 class RadiographicCLAHE:
-    \"\"\"Applies density-preserving blended CLAHE on the LAB luminance channel (pickle-safe).\"\"\"
-    def __init__(self, clip_limit: float = 1.0, tile_grid_size: Tuple[int, int] = (8, 8), blend_alpha: float = 0.20):
+    \"\"\"Normalizes luminance across heterogeneous X-ray scanners via LAB CLAHE.\"\"\"
+    def __init__(self, clip_limit: float = 2.0, tile_grid_size: Tuple[int, int] = (8, 8), blend_alpha: float = 0.65):
         self.clip_limit = clip_limit
         self.tile_grid_size = tile_grid_size
         self.blend_alpha = blend_alpha
@@ -340,6 +405,45 @@ class RadiographicCLAHE:
         merged = cv2.merge((l_blended, a_chan, b_chan))
         return Image.fromarray(cv2.cvtColor(merged, cv2.COLOR_LAB2RGB))
 
+roi_extractor = KneeJointROIExtractor()
+pad_square = PadToSquare()
+clahe_transform = RadiographicCLAHE(clip_limit=2.0, tile_grid_size=(8, 8), blend_alpha=0.65)
+preprocess_roi = transforms.Compose([
+    roi_extractor,
+    pad_square,
+    transforms.Resize((IMG_SIZE, IMG_SIZE), interpolation=transforms.InterpolationMode.BICUBIC),
+    clahe_transform,
+])
+
+def cache_preprocessed_splits(splits_dict: Dict[str, List[Tuple[str, int, str]]], cache_dir: str) -> Dict[str, List[Tuple[str, int, str]]]:
+    os.makedirs(cache_dir, exist_ok=True)
+    cached_splits = {}
+    t0 = time.time()
+
+    def _process_one(item):
+        fp, lbl, cls_name = item
+        key = hashlib.md5(f"{fp}_{IMG_SIZE}_v2".encode()).hexdigest()
+        out_fp = os.path.join(cache_dir, f"{key}.png")
+        if not os.path.exists(out_fp):
+            with Image.open(fp) as im:
+                im.thumbnail((768, 768), Image.BILINEAR)
+                proc = preprocess_roi(im.convert("RGB"))
+                proc.save(out_fp, format="PNG")
+            return (out_fp, lbl, cls_name), 1
+        return (out_fp, lbl, cls_name), 0
+
+    n_done = 0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for split_name, items in splits_dict.items():
+            res = list(pool.map(_process_one, items))
+            cached_splits[split_name] = [r[0] for r in res]
+            n_done += sum(r[1] for r in res)
+    print(f"Pre-cached {n_done} aspect-preserved {IMG_SIZE}x{IMG_SIZE} ROI+CLAHE PNGs to {cache_dir} in {time.time()-t0:.1f}s")
+    return cached_splits
+
+CACHE_DIR = "/tmp/.roi_cache_v2" if IS_KAGGLE else "./.roi_cache_v2"
+cached_splits = cache_preprocessed_splits(splits, CACHE_DIR)
+
 class KneeRadiographDataset(Dataset):
     def __init__(self, samples: List[Tuple[str, int, str]], transform=None):
         self.samples = samples
@@ -349,93 +453,94 @@ class KneeRadiographDataset(Dataset):
         return len(self.samples)
 
     def __getitem__(self, idx):
-        img_path, label, class_name = self.samples[idx]
+        img_path, label, _ = self.samples[idx]
         image = Image.open(img_path).convert("RGB")
         if self.transform:
             image = self.transform(image)
         return image, label, img_path
 
-# Standard ImageNet normalization for transfer learning
 imagenet_mean = [0.485, 0.456, 0.406]
 imagenet_std = [0.229, 0.224, 0.225]
-roi_extractor = KneeJointROIExtractor(min_keep_w=0.55, min_keep_h=0.60)
-clahe_transform = RadiographicCLAHE(clip_limit=1.0, tile_grid_size=(8, 8), blend_alpha=0.20)
 
 train_transform = transforms.Compose([
-    roi_extractor,
-    transforms.RandomResizedCrop(224, scale=(0.68, 1.0), ratio=(0.80, 1.25)),
-    clahe_transform,
     transforms.RandomHorizontalFlip(p=0.5),
-    transforms.RandomRotation(degrees=10),
-    transforms.ColorJitter(brightness=0.15, contrast=0.15),
-    transforms.RandomAffine(degrees=0, translate=(0.04, 0.04)),
+    transforms.RandomRotation(degrees=8),
+    transforms.RandomAffine(degrees=0, translate=(0.03, 0.03), scale=(0.94, 1.06)),
+    transforms.ColorJitter(brightness=0.12, contrast=0.12),
     transforms.ToTensor(),
     transforms.Normalize(mean=imagenet_mean, std=imagenet_std),
-    transforms.RandomErasing(p=0.20, scale=(0.02, 0.08))
 ])
 
 eval_transform = transforms.Compose([
-    roi_extractor,
-    transforms.Resize((224, 224)),
-    clahe_transform,
     transforms.ToTensor(),
     transforms.Normalize(mean=imagenet_mean, std=imagenet_std)
 ])
 
-# Batch size 16 provides optimal gradient descent without exceeding Colab T4 limits
 BATCH_SIZE = 16
 NUM_WORKERS = 2
 
-train_loader = DataLoader(KneeRadiographDataset(splits["train"], train_transform), batch_size=BATCH_SIZE, shuffle=True, num_workers=NUM_WORKERS, pin_memory=True)
-val_loader = DataLoader(KneeRadiographDataset(splits["val"], eval_transform), batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS, pin_memory=True)
-test_loader = DataLoader(KneeRadiographDataset(splits["test"], eval_transform), batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS, pin_memory=True)
+train_loader = DataLoader(KneeRadiographDataset(cached_splits["train"], train_transform), batch_size=BATCH_SIZE, shuffle=True, num_workers=NUM_WORKERS, pin_memory=True)
+val_loader = DataLoader(KneeRadiographDataset(cached_splits["val"], eval_transform), batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS, pin_memory=True)
+test_loader = DataLoader(KneeRadiographDataset(cached_splits["test"], eval_transform), batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS, pin_memory=True)
 
-print(f"DataLoaders successfully built:")
+print(f"DataLoaders successfully built (Input={IMG_SIZE}x{IMG_SIZE}, Aspect-Preserved ROI):")
 print(f"  Train Batches: {len(train_loader)} | Val Batches: {len(val_loader)} | Test Batches: {len(test_loader)}")
 """)
 
     # -------------------------------------------------------------
-    # SECTION 5: MODEL BUILDERS
+    # SECTION 5: MODEL BUILDERS (3 COMPLEMENTARY BACKBONES)
     # -------------------------------------------------------------
-    add_md("""## 5. Model Architectures (ResNet-101 & DenseNet-201)
-Both models are initialized with ImageNet-1K pretrained weights and customized with regularized dense heads (Dropout + BatchNorm).""")
+    add_md("""## 5. Multi-Architecture Model Builders (ResNet-101, DenseNet-201 & ConvNeXt-Small)
+All backbones initialize from ImageNet-1K pretrained weights and use batch-invariant **`LayerNorm` + `GELU`** classifier heads (eliminating small-batch `BatchNorm1d` inference variance).""")
 
-    add_code("""def build_resnet101(num_classes: int = 2, dropout: float = 0.3) -> nn.Module:
-    model = models.resnet101(weights=models.ResNet101_Weights.DEFAULT)
-    in_features = model.fc.in_features
-    model.fc = nn.Sequential(
+    add_code("""def make_classifier_head(in_features: int, num_classes: int = 2, dropout: float = 0.30) -> nn.Module:
+    return nn.Sequential(
         nn.Dropout(p=dropout),
         nn.Linear(in_features, 256),
-        nn.ReLU(inplace=True),
-        nn.BatchNorm1d(256),
+        nn.GELU(),
+        nn.LayerNorm(256),
         nn.Dropout(p=dropout * 0.5),
         nn.Linear(256, num_classes)
     )
+
+def build_resnet101(num_classes: int = 2, dropout: float = 0.30, pretrained: bool = True) -> nn.Module:
+    w = models.ResNet101_Weights.DEFAULT if pretrained else None
+    model = models.resnet101(weights=w)
+    model.fc = make_classifier_head(model.fc.in_features, num_classes, dropout)
     return model
 
-def build_densenet201(num_classes: int = 2, dropout: float = 0.3) -> nn.Module:
-    model = models.densenet201(weights=models.DenseNet201_Weights.DEFAULT)
-    in_features = model.classifier.in_features
-    model.classifier = nn.Sequential(
-        nn.Dropout(p=dropout),
-        nn.Linear(in_features, 256),
-        nn.ReLU(inplace=True),
-        nn.BatchNorm1d(256),
-        nn.Dropout(p=dropout * 0.5),
-        nn.Linear(256, num_classes)
-    )
+def build_densenet201(num_classes: int = 2, dropout: float = 0.30, pretrained: bool = True) -> nn.Module:
+    w = models.DenseNet201_Weights.DEFAULT if pretrained else None
+    model = models.densenet201(weights=w)
+    model.classifier = make_classifier_head(model.classifier.in_features, num_classes, dropout)
     return model
 
-print("Model builder definitions loaded successfully.")
+def build_convnext_small(num_classes: int = 2, dropout: float = 0.30, pretrained: bool = True) -> nn.Module:
+    w = models.ConvNeXt_Small_Weights.DEFAULT if pretrained else None
+    model = models.convnext_small(weights=w)
+    in_features = model.classifier[2].in_features
+    model.classifier[2] = make_classifier_head(in_features, num_classes, dropout)
+    return model
+
+print("3-Backbone builder definitions (ResNet-101, DenseNet-201, ConvNeXt-Small) loaded.")
 """)
 
     # -------------------------------------------------------------
-    # SECTION 6: TRAINING ENGINE
+    # SECTION 6: TWO-STAGE DIFFERENTIAL FINE-TUNING ENGINE + TTA
     # -------------------------------------------------------------
-    add_md("""## 6. Training Pipeline with Mixed Precision (AMP)
-To prevent VRAM crashes on Colab Free Tier, we train ResNet-101 first, save its best weights, purge GPU memory, and then train DenseNet-201.""")
+    add_md("""## 6. Two-Stage Differential Fine-Tuning (AMP + Cosine Schedule + 2x TTA)
+1. **Stage 1 — Head Warmup (3 Epochs, Backbone Frozen):** Trains only the new classification head at `lr=5e-4` so random initial gradients never corrupt pretrained bone/texture filters.
+2. **Stage 2 — Full Differential Fine-Tuning (25 Epochs):** Unfreezes the entire backbone with differential learning rates (`backbone=3e-5`, `head=2e-4`), `CosineAnnealingLR`, class-balanced loss weights, and **2x Test-Time Augmentation (Original + H-Flip)** checkpoint selection.""")
 
-    add_code("""def train_one_epoch(model, loader, criterion, optimizer, scaler, device):
+    add_code("""def _compute_auc_np(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    pos = (y_true == 1)
+    n_p, n_n = int(np.sum(pos)), int(np.sum(~pos))
+    if n_p == 0 or n_n == 0:
+        return 0.5
+    ranks = np.argsort(np.argsort(y_prob)) + 1
+    return float((np.sum(ranks[pos]) - n_p * (n_p + 1) / 2.0) / (n_p * n_n))
+
+def train_one_epoch(model, loader, criterion, optimizer, scaler, device):
     model.train()
     total_loss, correct, total = 0.0, 0, 0
     use_cuda = (device.type == "cuda")
@@ -462,69 +567,112 @@ To prevent VRAM crashes on Colab Free Tier, we train ResNet-101 first, save its 
     return total_loss / (total + 1e-9), correct / (total + 1e-9)
 
 @torch.no_grad()
-def evaluate_epoch(model, loader, criterion, device):
+def evaluate_epoch_tta(model, loader, criterion, device):
     model.eval()
-    total_loss, correct, total = 0.0, 0, 0
+    total_loss, total = 0.0, 0
+    all_probs, all_targets = [], []
     use_cuda = (device.type == "cuda")
 
     for images, targets, _ in loader:
         images, targets = images.to(device, non_blocking=True), targets.to(device, non_blocking=True)
         with autocast(device_type=device.type, enabled=use_cuda):
-            outputs = model(images)
-            loss = criterion(outputs, targets)
+            out1 = model(images)
+            out2 = model(torch.flip(images, dims=[3]))
+            loss = 0.5 * (criterion(out1, targets) + criterion(out2, targets))
+            probs = 0.5 * (torch.softmax(out1, dim=1)[:, 1] + torch.softmax(out2, dim=1)[:, 1])
 
         total_loss += loss.item() * images.size(0)
-        _, preds = outputs.max(1)
-        correct += preds.eq(targets).sum().item()
         total += targets.size(0)
+        all_probs.extend(probs.cpu().numpy())
+        all_targets.extend(targets.cpu().numpy())
 
-    return total_loss / (total + 1e-9), correct / (total + 1e-9)
+    y_t = np.asarray(all_targets)
+    y_p = np.asarray(all_probs)
+    va_acc = float(np.mean((y_p >= 0.50).astype(int) == y_t))
+    va_auc = _compute_auc_np(y_t, y_p)
+    return total_loss / (total + 1e-9), va_acc, va_auc
 
 def train_backbone(
     model_name: str,
     model: nn.Module,
+    head_attr: str,
     train_loader: DataLoader,
     val_loader: DataLoader,
-    epochs: int = 20,
-    lr: float = 1e-4,
+    warmup_epochs: int = 3,
+    finetune_epochs: int = 25,
+    backbone_lr: float = 3e-5,
+    head_lr: float = 2e-4,
     device: torch.device = device
 ) -> Tuple[nn.Module, Dict]:
     os.makedirs("./checkpoints", exist_ok=True)
     save_path = f"./checkpoints/best_{model_name}.pth"
-
     model = model.to(device)
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
-    optimizer = AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
-    scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=2)
+
+    tr_labels = [lbl for _, lbl, _ in train_loader.dataset.samples]
+    n0, n1 = max(1, tr_labels.count(0)), max(1, tr_labels.count(1))
+    cls_w = torch.tensor([(n0 + n1) / (2.0 * n0), (n0 + n1) / (2.0 * n1)], dtype=torch.float32, device=device)
+    criterion = nn.CrossEntropyLoss(weight=cls_w, label_smoothing=0.02)
     scaler = GradScaler(device.type, enabled=(device.type == "cuda"))
 
-    history = {"train_loss": [], "train_acc": [], "val_loss": [], "val_acc": [], "best_epoch": 0}
-    best_val_loss = float("inf")
-    patience, patience_counter = 6, 0
+    head_module = getattr(model, head_attr)
+    head_ids = {id(p) for p in head_module.parameters()}
+    backbone_params = [p for p in model.parameters() if id(p) not in head_ids]
+    head_params = list(head_module.parameters())
 
-    print(f"\\n--> Training {model_name.upper()} on {device} (Max {epochs} Epochs)...")
-    for epoch in range(1, epochs + 1):
+    # Stage 1: freeze backbone, warm up classifier head
+    for p in backbone_params:
+        p.requires_grad = False
+    optimizer = AdamW(head_params, lr=5e-4, weight_decay=1e-2)
+    scheduler = None
+
+    total_epochs = warmup_epochs + finetune_epochs
+    history = {"train_loss": [], "train_acc": [], "val_loss": [], "val_acc": [], "val_auc": [], "best_epoch": 0}
+    best_score = -float("inf")
+    patience, patience_counter = 9, 0
+
+    print(f"\\n--> Training {model_name.upper()} on {device} ({warmup_epochs} Warmup + {finetune_epochs} Fine-Tune Epochs)...")
+    for epoch in range(1, total_epochs + 1):
+        if epoch == warmup_epochs + 1:
+            for p in backbone_params:
+                p.requires_grad = True
+            early_prefixes = ("conv1.", "bn1.", "layer1.", "layer2.", "features.conv0", "features.norm0", "features.denseblock1", "features.transition1", "features.denseblock2", "features.0.", "features.1.", "features.2.", "features.3.")
+            early_params = [p for n, p in model.named_parameters() if id(p) not in head_ids and n.startswith(early_prefixes)]
+            early_ids = {id(p) for p in early_params}
+            deep_params = [p for p in backbone_params if id(p) not in early_ids]
+            optimizer = AdamW([
+                {"params": early_params, "lr": backbone_lr * 0.35},
+                {"params": deep_params, "lr": backbone_lr},
+                {"params": head_params, "lr": head_lr},
+            ], weight_decay=2e-2)
+            scheduler = CosineAnnealingLR(optimizer, T_max=finetune_epochs, eta_min=1e-6)
+            patience_counter = 0
+            print(f"  [Stage 2 Unfrozen -> early_lr={backbone_lr*0.35:.1e}, deep_lr={backbone_lr:.1e}, head_lr={head_lr:.1e}]")
+
         t0 = time.time()
         tr_loss, tr_acc = train_one_epoch(model, train_loader, criterion, optimizer, scaler, device)
-        va_loss, va_acc = evaluate_epoch(model, val_loader, criterion, device)
-        scheduler.step(va_loss)
+        va_loss, va_acc, va_auc = evaluate_epoch_tta(model, val_loader, criterion, device)
+        if scheduler is not None:
+            scheduler.step()
 
         history["train_loss"].append(tr_loss)
         history["train_acc"].append(tr_acc)
         history["val_loss"].append(va_loss)
         history["val_acc"].append(va_acc)
+        history["val_auc"].append(va_auc)
 
-        print(f"Epoch [{epoch:2d}/{epochs:2d}] ({time.time()-t0:.1f}s) | "
+        cur_score = 0.50 * va_auc + 0.50 * va_acc - 0.10 * va_loss
+        lr_show = optimizer.param_groups[0]["lr"]
+        print(f"Epoch [{epoch:2d}/{total_epochs:2d}] ({time.time()-t0:.1f}s) | "
               f"Train Loss: {tr_loss:.4f}, Acc: {tr_acc*100:5.2f}% | "
-              f"Val Loss: {va_loss:.4f}, Acc: {va_acc*100:5.2f}% | LR: {optimizer.param_groups[0]['lr']:.1e}")
+              f"Val(TTA) Loss: {va_loss:.4f}, Acc: {va_acc*100:5.2f}%, AUC: {va_auc:.4f} | LR: {lr_show:.1e}")
 
-        if va_loss < best_val_loss:
-            best_val_loss = va_loss
+        if cur_score > best_score:
+            best_score = cur_score
             history["best_epoch"] = epoch
             torch.save(model.state_dict(), save_path)
-            print(f"  [Checkpoint saved -> Val Loss: {best_val_loss:.4f}]")
+            print(f"  [Checkpoint saved -> Val Acc: {va_acc*100:5.2f}%, AUC: {va_auc:.4f}]")
             patience_counter = 0
-        else:
+        elif epoch > warmup_epochs:
             patience_counter += 1
             if patience_counter >= patience:
                 print(f"Early stopping triggered at epoch {epoch}.")
@@ -538,83 +686,113 @@ def train_backbone(
 """)
 
     # -------------------------------------------------------------
-    # SECTION 7: SEQUENTIAL EXECUTION
+    # SECTION 7: SEQUENTIAL 3-BACKBONE TRAINING & 2x TTA EXTRACTION
     # -------------------------------------------------------------
-    add_md("""## 7. Sequential Training Execution
-We train ResNet-101 first, extract its probabilities, delete it from VRAM, and then train DenseNet-201.""")
+    add_md("""## 7. Sequential 3-Backbone Training & 2x TTA Probability Extraction
+Trains ResNet-101, DenseNet-201, and ConvNeXt-Small sequentially (purging GPU VRAM between models) and extracts 2x TTA validation/test probabilities.""")
 
-    add_code("""# Set training epochs (20 epochs is fast and reaches high convergence)
-NUM_EPOCHS = 20
-
-# 1. Train ResNet-101
-print("STEP 1: Training ResNet-101 Backbone...")
-resnet_model = build_resnet101()
-resnet_model, resnet_history = train_backbone("resnet101", resnet_model, train_loader, val_loader, epochs=NUM_EPOCHS)
-
-# Extract predictions for ResNet
-@torch.no_grad()
-def get_probabilities(model, loader, device):
+    add_code("""@torch.no_grad()
+def get_probabilities(model, loader, device, use_tta: bool = True):
     model.eval()
     all_probs, all_targets = [], []
     for images, targets, _ in loader:
-        images = images.to(device)
-        outputs = model(images)
-        probs = torch.softmax(outputs, dim=1)[:, 1].cpu().numpy()
-        all_probs.extend(probs)
+        images = images.to(device, non_blocking=True)
+        out1 = model(images)
+        probs = torch.softmax(out1, dim=1)[:, 1]
+        if use_tta:
+            out2 = model(torch.flip(images, dims=[3]))
+            probs = 0.5 * (probs + torch.softmax(out2, dim=1)[:, 1])
+        all_probs.extend(probs.cpu().numpy())
         all_targets.extend(targets.numpy())
     return np.array(all_probs), np.array(all_targets)
 
-p_resnet_val, y_val = get_probabilities(resnet_model, val_loader, device)
-p_resnet_test, y_test = get_probabilities(resnet_model, test_loader, device)
+WARMUP_EPOCHS = 3
+FINETUNE_EPOCHS = 25
 
-# Free GPU Memory
-del resnet_model
-gc.collect()
-if device.type == "cuda":
-    torch.cuda.empty_cache()
-print("GPU Memory Cleared for DenseNet-201.")
+# 1. Train ResNet-101
+print("STEP 1/3: Training ResNet-101 Backbone...")
+resnet_model = build_resnet101()
+resnet_model, resnet_history = train_backbone(
+    "resnet101", resnet_model, "fc", train_loader, val_loader,
+    warmup_epochs=WARMUP_EPOCHS, finetune_epochs=FINETUNE_EPOCHS
+)
+p_resnet_val, y_val = get_probabilities(resnet_model, val_loader, device, use_tta=True)
+p_resnet_test, y_test = get_probabilities(resnet_model, test_loader, device, use_tta=True)
+del resnet_model; gc.collect()
+if device.type == "cuda": torch.cuda.empty_cache()
 
 # 2. Train DenseNet-201
-print("\\nSTEP 2: Training DenseNet-201 Backbone...")
+print("\\nSTEP 2/3: Training DenseNet-201 Backbone...")
 densenet_model = build_densenet201()
-densenet_model, densenet_history = train_backbone("densenet201", densenet_model, train_loader, val_loader, epochs=NUM_EPOCHS)
+densenet_model, densenet_history = train_backbone(
+    "densenet201", densenet_model, "classifier", train_loader, val_loader,
+    warmup_epochs=WARMUP_EPOCHS, finetune_epochs=FINETUNE_EPOCHS
+)
+p_dense_val, _ = get_probabilities(densenet_model, val_loader, device, use_tta=True)
+p_dense_test, _ = get_probabilities(densenet_model, test_loader, device, use_tta=True)
+del densenet_model; gc.collect()
+if device.type == "cuda": torch.cuda.empty_cache()
 
-p_dense_val, _ = get_probabilities(densenet_model, val_loader, device)
-p_dense_test, _ = get_probabilities(densenet_model, test_loader, device)
-
-del densenet_model
-gc.collect()
-if device.type == "cuda":
-    torch.cuda.empty_cache()
-print("Sequential Training Complete! Extracted probability arrays.")
+# 3. Train ConvNeXt-Small
+print("\\nSTEP 3/3: Training ConvNeXt-Small Backbone...")
+convnext_model = build_convnext_small()
+convnext_model, convnext_history = train_backbone(
+    "convnext_small", convnext_model, "classifier", train_loader, val_loader,
+    warmup_epochs=WARMUP_EPOCHS, finetune_epochs=FINETUNE_EPOCHS
+)
+p_conv_val, _ = get_probabilities(convnext_model, val_loader, device, use_tta=True)
+p_conv_test, _ = get_probabilities(convnext_model, test_loader, device, use_tta=True)
+del convnext_model; gc.collect()
+if device.type == "cuda": torch.cuda.empty_cache()
+print("3-Backbone Sequential Training & 2x TTA Extraction Complete!")
 """)
 
     # -------------------------------------------------------------
-    # SECTION 8: PSO OPTIMIZATION -> FUZZY FUSION -> SOFTMAX
+    # SECTION 8: PSO OPTIMIZATION -> 27-RULE FUZZY FUSION -> SOFTMAX
     # -------------------------------------------------------------
-    add_md("""## 8. PSO Optimization → Fuzzy Fusion → Softmax Classification
-Implements the sequential decision pipeline:
-1. **PSO Optimization (`PSOFuzzyOptimizer`)**: Tunes the 7 Mamdani fuzzy membership boundaries and Softmax temperature $\\gamma$ strictly on the **validation set** at threshold $\\tau = 0.50$.
-2. **Fuzzy Fusion (`_mamdani_defuzz`)**: Evaluates the 9-rule Mamdani FIS + Centroid Defuzzification separately on both class channels ($\\text{Normal}$ and $\\text{Osteoporosis}$) to produce fused fuzzy class evidence $[\\tilde{f}_{\\text{Normal}},\\, \\tilde{f}_{\\text{Osteo}}]$.
-3. **Softmax Classification**: Applies temperature-scaled Softmax $\\text{Softmax}(\\gamma \\cdot [\\tilde{f}_{\\text{Normal}},\\, \\tilde{f}_{\\text{Osteo}}])$ to yield calibrated class probabilities centered at $\\tau = 0.50$.""")
+    add_md("""## 8. PSO-Weighted 27-Rule Mamdani Fuzzy Fusion → Softmax Classification
+Extends Mamdani FIS to all 3 backbones `(ResNet-101, DenseNet-201, ConvNeXt-Small)` with **27 linguistic rules** + PSO-learned backbone reliability weights `[w_res, w_den, w_cnx]`, optimizing membership boundaries, Softmax temperature $\\gamma$, and balanced accuracy/Youden-J threshold $\\tau$ strictly on validation probabilities.""")
 
     add_code("""class FuzzyFusionEngine:
-    def __init__(self, low_bounds=(0.15, 0.40), med_bounds=(0.25, 0.50, 0.75), high_bounds=(0.60, 0.85), softmax_temp: float = 4.0, n_disc=101):
+    TERMS = ("L", "M", "H")
+    TERM_NAMES = ("Normal(L)", "Uncertain(M)", "Osteo(H)")
+
+    def __init__(
+        self,
+        low_bounds=(0.15, 0.40),
+        med_bounds=(0.25, 0.50, 0.75),
+        high_bounds=(0.60, 0.85),
+        softmax_temp: float = 4.0,
+        weights=(1/3, 1/3, 1/3),
+        n_disc: int = 101,
+    ):
         self.low_bounds = tuple(float(x) for x in low_bounds)
         self.med_bounds = tuple(float(x) for x in med_bounds)
         self.high_bounds = tuple(float(x) for x in high_bounds)
         self.softmax_temp = float(softmax_temp)
+        w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-4)
+        self.weights = tuple((w / np.sum(w)).tolist())
+
         self.l_a, self.l_b = self.low_bounds
         self.m_a, self.m_b, self.m_c = self.med_bounds
         self.h_a, self.h_b = self.high_bounds
         self.y_universe = np.linspace(0.0, 1.0, n_disc)
 
-        # Precompute output membership curves & analytical centroid endpoints
         self.out_l = self._mu_low(self.y_universe)
         self.out_m = self._mu_med(self.y_universe)
         self.out_h = self._mu_high(self.y_universe)
         self.c_min = float(np.sum(self.out_l * self.y_universe) / (np.sum(self.out_l) + 1e-9))
         self.c_max = float(np.sum(self.out_h * self.y_universe) / (np.sum(self.out_h) + 1e-9))
+
+        # Build 27 Mamdani rules using reliability-weighted consequent scores
+        w_r, w_d, w_c = self.weights
+        self.rule_meta = []
+        for a in range(3):
+            for b in range(3):
+                for c in range(3):
+                    score = w_r * a + w_d * b + w_c * c
+                    cons = 0 if score < 0.75 else (2 if score > 1.25 else 1)
+                    self.rule_meta.append((a, b, c, cons))
 
     def _mu_low(self, x):
         res = np.ones_like(x, dtype=np.float64)
@@ -634,106 +812,117 @@ Implements the sequential decision pipeline:
         res[x >= self.h_b] = 1.0
         return np.clip(res, 0.0, 1.0)
 
-    def _mamdani_defuzz(self, p1: np.ndarray, p2: np.ndarray) -> np.ndarray:
-        l1, m1, h1 = self._mu_low(p1), self._mu_med(p1), self._mu_high(p1)
-        l2, m2, h2 = self._mu_low(p2), self._mu_med(p2), self._mu_high(p2)
+    def _fuzzify(self, p: np.ndarray) -> np.ndarray:
+        return np.stack([self._mu_low(p), self._mu_med(p), self._mu_high(p)], axis=0)
 
-        # 9 Mamdani Rules (Min t-norm)
-        w1, w2, w3 = np.minimum(l1, l2), np.minimum(l1, m2), np.minimum(l1, h2)
-        w4, w5, w6 = np.minimum(m1, l2), np.minimum(m1, m2), np.minimum(m1, h2)
-        w7, w8, w9 = np.minimum(h1, l2), np.minimum(h1, m2), np.minimum(h1, h2)
+    def _mamdani_defuzz(self, p_res: np.ndarray, p_den: np.ndarray, p_cnx: np.ndarray) -> np.ndarray:
+        m1 = self._fuzzify(p_res)
+        m2 = self._fuzzify(p_den)
+        m3 = self._fuzzify(p_cnx)
 
-        fire_low = np.maximum.reduce([w1, w2, w4])
-        fire_med = np.maximum.reduce([w3, w5, w7])
-        fire_high = np.maximum.reduce([w6, w8, w9])
+        fire_sets = [[], [], []]
+        for a, b, c, cons in self.rule_meta:
+            fire_sets[cons].append(np.minimum.reduce([m1[a], m2[b], m3[c]]))
 
-        # Centroid Defuzzification across Y universe
-        c_low = np.minimum(fire_low[:, None], self.out_l[None, :])
-        c_med = np.minimum(fire_med[:, None], self.out_m[None, :])
-        c_high = np.minimum(fire_high[:, None], self.out_h[None, :])
-        agg = np.maximum.reduce([c_low, c_med, c_high])
+        fire_low = np.maximum.reduce(fire_sets[0]) if fire_sets[0] else np.zeros_like(p_res)
+        fire_med = np.maximum.reduce(fire_sets[1]) if fire_sets[1] else np.zeros_like(p_res)
+        fire_high = np.maximum.reduce(fire_sets[2]) if fire_sets[2] else np.zeros_like(p_res)
 
+        agg = np.maximum.reduce([
+            np.minimum(fire_low[:, None], self.out_l[None, :]),
+            np.minimum(fire_med[:, None], self.out_m[None, :]),
+            np.minimum(fire_high[:, None], self.out_h[None, :]),
+        ])
         num = np.sum(agg * self.y_universe, axis=1)
         den = np.sum(agg, axis=1)
-        fallback = 0.5 * (p1 + p2)
+        fallback = self.weights[0]*p_res + self.weights[1]*p_den + self.weights[2]*p_cnx
         return np.clip(np.where(den > 1e-7, num / (den + 1e-9), fallback), 0.0, 1.0)
 
-    def predict_fuzzy_logits(self, p_res: np.ndarray, p_den: np.ndarray) -> np.ndarray:
+    def predict_fuzzy_logits(self, p_res: np.ndarray, p_den: np.ndarray, p_cnx: np.ndarray) -> np.ndarray:
         p1 = np.atleast_1d(np.asarray(p_res, dtype=np.float64))
         p2 = np.atleast_1d(np.asarray(p_den, dtype=np.float64))
-        f_raw = self._mamdani_defuzz(p1, p2)
+        p3 = np.atleast_1d(np.asarray(p_cnx, dtype=np.float64))
+        f_raw = self._mamdani_defuzz(p1, p2, p3)
         f_osteo = np.clip((f_raw - self.c_min) / (self.c_max - self.c_min + 1e-9), 0.0, 1.0)
-        f_normal = 1.0 - f_osteo
-        return np.stack([f_normal, f_osteo], axis=1)
+        return np.stack([1.0 - f_osteo, f_osteo], axis=1)
 
-    def predict_proba(self, p_res: np.ndarray, p_den: np.ndarray) -> np.ndarray:
-        # Fuzzy Fusion -> Softmax Classification
-        fuzzy_logits = self.softmax_temp * self.predict_fuzzy_logits(p_res, p_den)
+    def predict_proba(self, p_res: np.ndarray, p_den: np.ndarray, p_cnx: np.ndarray) -> np.ndarray:
+        fuzzy_logits = self.softmax_temp * self.predict_fuzzy_logits(p_res, p_den, p_cnx)
         shifted = fuzzy_logits - np.max(fuzzy_logits, axis=1, keepdims=True)
         exp_scores = np.exp(shifted)
-        softmax_probs = exp_scores / np.sum(exp_scores, axis=1, keepdims=True)
-        return softmax_probs[:, 1]
+        return (exp_scores / np.sum(exp_scores, axis=1, keepdims=True))[:, 1]
 
-# 1. Baseline Fuzzy Fusion -> Softmax (Fixed Threshold tau = 0.50)
-fuzzy_engine = FuzzyFusionEngine(softmax_temp=4.0)
-p_fuzzy_val = fuzzy_engine.predict_proba(p_resnet_val, p_dense_val)
+    def explain_sample(self, p_res: float, p_den: float, p_cnx: float, top_k: int = 3) -> Dict:
+        m1 = self._fuzzify(np.array([p_res]))[:, 0]
+        m2 = self._fuzzify(np.array([p_den]))[:, 0]
+        m3 = self._fuzzify(np.array([p_cnx]))[:, 0]
+        cons_names = ("LOW (Normal)", "MED (Borderline)", "HIGH (Osteoporosis)")
+        fired = []
+        for idx, (a, b, c, cons) in enumerate(self.rule_meta, 1):
+            s = float(min(m1[a], m2[b], m3[c]))
+            if s > 0.0:
+                fired.append((s, f"R{idx}: Res={self.TERMS[a]} & Den={self.TERMS[b]} & Cnx={self.TERMS[c]} -> {cons_names[cons]}"))
+        fired.sort(key=lambda x: -x[0])
+        p_fuz = float(self.predict_proba(p_res, p_den, p_cnx)[0])
+        spread = float(np.std([p_res, p_den, p_cnx]))
+        return {
+            "p_fuzzy": p_fuz,
+            "agreement_std": spread,
+            "top_rules": fired[:top_k],
+            "weights": self.weights,
+        }
+
+# 1. Baseline 27-Rule Fuzzy Fusion -> Softmax (Fixed Equal Weights, tau=0.50)
+fuzzy_engine = FuzzyFusionEngine(softmax_temp=4.0, weights=(1/3, 1/3, 1/3))
+p_fuzzy_val = fuzzy_engine.predict_proba(p_resnet_val, p_dense_val, p_conv_val)
 best_tau = 0.50
 pred_base = (p_fuzzy_val >= best_tau).astype(int)
-tp_b = np.sum((pred_base == 1) & (y_val == 1))
-fp_b = np.sum((pred_base == 1) & (y_val == 0))
-fn_b = np.sum((pred_base == 0) & (y_val == 1))
-best_val_f1 = float(2 * tp_b / (2 * tp_b + fp_b + fn_b + 1e-9))
+acc_b = float(np.mean(pred_base == y_val))
+print(f"Baseline Fuzzy->Softmax (Equal Weights, tau=0.50) -> Val Acc = {acc_b*100:.2f}%")
 
-print(f"Baseline Fuzzy->Softmax Threshold: tau = {best_tau:.2f} (Validation F1 = {best_val_f1:.4f})")
-
-# 2. Particle Swarm Optimization (PSO) -> Fuzzy Fusion -> Softmax
+# 2. PSO -> Reliability-Weighted 27-Rule Fuzzy -> Softmax Optimizer
 class PSOFuzzyOptimizer:
-    \"\"\"Tunes [l_a, l_width, m_peak, m_half_w, h_b, h_width, softmax_temp, tau] on validation data.\"\"\"
-    def __init__(self, n_particles: int = 35, n_iters: int = 70, c1: float = 1.5, c2: float = 1.5, seed: int = 42):
+    \"\"\"Tunes [l_a, l_w, m_b, m_w, h_b, h_w, temp, tau, w_res, w_den, w_cnx] on validation data.\"\"\"
+    def __init__(self, n_particles: int = 45, n_iters: int = 90, c1: float = 1.5, c2: float = 1.5, seed: int = 42):
         self.n_particles = n_particles
         self.n_iters = n_iters
         self.c1 = c1
         self.c2 = c2
         self.seed = seed
-        self.lb = np.array([0.05, 0.15, 0.40, 0.15, 0.75, 0.15, 3.0, 0.25], dtype=np.float64)
-        self.ub = np.array([0.25, 0.35, 0.60, 0.35, 0.95, 0.35, 8.0, 0.55], dtype=np.float64)
+        self.lb = np.array([0.05, 0.15, 0.40, 0.15, 0.75, 0.15, 3.0, 0.35, 0.10, 0.10, 0.10], dtype=np.float64)
+        self.ub = np.array([0.25, 0.35, 0.60, 0.35, 0.95, 0.35, 8.0, 0.65, 1.00, 1.00, 1.00], dtype=np.float64)
 
     @staticmethod
     def decode(vec: np.ndarray):
-        l_a, l_w, m_b, m_w, h_b, h_w, temp, tau = vec
+        l_a, l_w, m_b, m_w, h_b, h_w, temp, tau, wr, wd, wc = vec
         m_a = float(max(0.05, m_b - m_w))
         m_c = float(min(0.95, m_b + m_w))
         l_b = float(min(0.65, max(l_a + l_w, m_b)))
         h_a = float(max(0.35, min(h_b - h_w, m_b)))
-        low_bounds = (float(l_a), l_b)
-        med_bounds = (m_a, float(m_b), m_c)
-        high_bounds = (h_a, float(h_b))
-        return low_bounds, med_bounds, high_bounds, float(temp), float(tau)
+        w_sum = wr + wd + wc + 1e-9
+        return (float(l_a), l_b), (m_a, float(m_b), m_c), (h_a, float(h_b)), float(temp), float(tau), (float(wr/w_sum), float(wd/w_sum), float(wc/w_sum))
 
     @staticmethod
     def _fitness(y_true: np.ndarray, y_prob: np.ndarray, tau: float) -> float:
         pred = (y_prob >= tau).astype(int)
         tp = np.sum((pred == 1) & (y_true == 1))
+        tn = np.sum((pred == 0) & (y_true == 0))
         fp = np.sum((pred == 1) & (y_true == 0))
         fn = np.sum((pred == 0) & (y_true == 1))
+        acc = (tp + tn) / (tp + tn + fp + fn + 1e-9)
         f1 = 2.0 * tp / (2.0 * tp + fp + fn + 1e-9)
         sens = tp / (tp + fn + 1e-9)
-
-        pos = (y_true == 1)
-        n_p, n_n = np.sum(pos), np.sum(~pos)
-        if n_p == 0 or n_n == 0:
-            auc_val = 0.5
-        else:
-            ranks = np.argsort(np.argsort(y_prob)) + 1
-            auc_val = float((np.sum(ranks[pos]) - n_p * (n_p + 1) / 2.0) / (n_p * n_n))
+        spec = tn / (tn + fp + 1e-9)
+        youden = sens + spec - 1.0
+        auc_val = _compute_auc_np(y_true, y_prob)
         brier = float(np.mean((y_prob - y_true) ** 2))
-        return float(0.50 * f1 + 0.30 * auc_val + 0.20 * sens - 0.25 * brier)
+        return float(0.45 * acc + 0.20 * f1 + 0.20 * auc_val + 0.15 * youden - 0.15 * brier)
 
-    def optimize(self, p_res_val: np.ndarray, p_den_val: np.ndarray, y_val: np.ndarray):
+    def optimize(self, p_res_val: np.ndarray, p_den_val: np.ndarray, p_cnx_val: np.ndarray, y_val: np.ndarray):
         rng = np.random.RandomState(self.seed)
         dim = len(self.lb)
         pos = rng.uniform(self.lb, self.ub, size=(self.n_particles, dim))
-        pos[0] = np.clip([0.15, 0.25, 0.50, 0.25, 0.85, 0.25, 4.0, 0.40], self.lb, self.ub)
+        pos[0] = np.clip([0.15, 0.25, 0.50, 0.25, 0.85, 0.25, 4.0, 0.50, 0.25, 0.40, 0.35], self.lb, self.ub)
         v_max = 0.20 * (self.ub - self.lb)
         vel = rng.uniform(-v_max, v_max, size=(self.n_particles, dim))
 
@@ -746,9 +935,9 @@ class PSOFuzzyOptimizer:
         for it in range(self.n_iters):
             w = 0.75 - 0.35 * (it / max(1, self.n_iters - 1))
             for i in range(self.n_particles):
-                low_b, med_b, high_b, temp_i, tau_i = self.decode(pos[i])
-                eng = FuzzyFusionEngine(low_bounds=low_b, med_bounds=med_b, high_bounds=high_b, softmax_temp=temp_i)
-                probs = eng.predict_proba(p_res_val, p_den_val)
+                low_b, med_b, high_b, temp_i, tau_i, w_i = self.decode(pos[i])
+                eng = FuzzyFusionEngine(low_bounds=low_b, med_bounds=med_b, high_bounds=high_b, softmax_temp=temp_i, weights=w_i)
+                probs = eng.predict_proba(p_res_val, p_den_val, p_cnx_val)
                 fit = self._fitness(y_val, probs, tau_i)
 
                 if fit > pbest_fit[i]:
@@ -765,21 +954,21 @@ class PSOFuzzyOptimizer:
             vel = np.clip(vel, -v_max, v_max)
             pos = np.clip(pos + vel, self.lb, self.ub)
 
-        low_opt, med_opt, high_opt, temp_opt, tau_opt = self.decode(gbest_pos)
-        best_engine = FuzzyFusionEngine(low_bounds=low_opt, med_bounds=med_opt, high_bounds=high_opt, softmax_temp=temp_opt)
+        low_opt, med_opt, high_opt, temp_opt, tau_opt, w_opt = self.decode(gbest_pos)
+        best_engine = FuzzyFusionEngine(low_bounds=low_opt, med_bounds=med_opt, high_bounds=high_opt, softmax_temp=temp_opt, weights=w_opt)
         return best_engine, tau_opt, history, gbest_fit
 
-pso_optimizer = PSOFuzzyOptimizer(n_particles=35, n_iters=70, seed=42)
+pso_optimizer = PSOFuzzyOptimizer(n_particles=45, n_iters=90, seed=42)
 pso_fuzzy_engine, pso_tau, pso_history, pso_best_fit = pso_optimizer.optimize(
-    p_resnet_val, p_dense_val, y_val
+    p_resnet_val, p_dense_val, p_conv_val, y_val
 )
 
-# Save PSO configuration so Section 12/13 inference uses identical tuned bounds, Softmax temp & tau
 pso_config = {
     "low_bounds": list(pso_fuzzy_engine.low_bounds),
     "med_bounds": list(pso_fuzzy_engine.med_bounds),
     "high_bounds": list(pso_fuzzy_engine.high_bounds),
     "softmax_temp": float(pso_fuzzy_engine.softmax_temp),
+    "weights": list(pso_fuzzy_engine.weights),
     "tau": float(pso_tau),
     "val_fitness": float(pso_best_fit),
 }
@@ -787,12 +976,10 @@ with open("./pso_fuzzy_config.json", "w") as f:
     json.dump(pso_config, f, indent=2)
 
 print("=" * 75)
-print("PSO -> FUZZY FUSION -> SOFTMAX OPTIMIZATION COMPLETE (Validation Only)")
+print("PSO -> 27-RULE FUZZY FUSION -> SOFTMAX OPTIMIZATION COMPLETE (Validation Only)")
 print("=" * 75)
-print(f"Best Val Fitness (0.5*F1 + 0.3*AUC + 0.2*Sens): {pso_best_fit:.4f}")
-print(f"Optimized low_bounds:   {tuple(round(x, 3) for x in pso_fuzzy_engine.low_bounds)}")
-print(f"Optimized med_bounds:   {tuple(round(x, 3) for x in pso_fuzzy_engine.med_bounds)}")
-print(f"Optimized high_bounds:  {tuple(round(x, 3) for x in pso_fuzzy_engine.high_bounds)}")
+print(f"Best Val Fitness:       {pso_best_fit:.4f}")
+print(f"Backbone Weights:       ResNet={pso_fuzzy_engine.weights[0]:.3f}, DenseNet={pso_fuzzy_engine.weights[1]:.3f}, ConvNeXt={pso_fuzzy_engine.weights[2]:.3f}")
 print(f"Optimized Softmax Temp: gamma = {pso_fuzzy_engine.softmax_temp:.3f}")
 print(f"Optimized Threshold:    tau = {pso_tau:.3f}")
 print("Saved configuration to ./pso_fuzzy_config.json")
@@ -802,7 +989,7 @@ print("Saved configuration to ./pso_fuzzy_config.json")
     # SECTION 9: STATISTICAL EVALUATION ON TEST SET
     # -------------------------------------------------------------
     add_md("""## 9. Test Set Benchmarking & 95% Bootstrap Confidence Intervals
-Evaluates ResNet-101, DenseNet-201, Simple Average, Weighted Average, and Fuzzy Fusion on the untouched holdout test set with **1,000 bootstrap resamples**.""")
+Evaluates ResNet-101, DenseNet-201, ConvNeXt-Small, 3-Model Simple Average, Baseline Fuzzy Fusion, and PSO-Weighted Fuzzy Fusion on the untouched holdout test set with **1,000 bootstrap resamples**.""")
 
     add_code("""def compute_test_metrics(y_true, y_prob, threshold=0.5):
     y_pred = (y_prob >= threshold).astype(int)
@@ -816,16 +1003,7 @@ Evaluates ResNet-101, DenseNet-201, Simple Average, Weighted Average, and Fuzzy 
     spec = tn / (tn + fp + 1e-9)
     prec = tp / (tp + fp + 1e-9)
     f1 = 2 * prec * sens / (prec + sens + 1e-9)
-
-    # Rank-sum AUC
-    pos = (y_true == 1)
-    n_p, n_n = np.sum(pos), np.sum(~pos)
-    if n_p == 0 or n_n == 0:
-        auc = 0.5
-    else:
-        ranks = np.argsort(np.argsort(y_prob)) + 1
-        auc = float((np.sum(ranks[pos]) - n_p * (n_p + 1) / 2.0) / (n_p * n_n))
-
+    auc = _compute_auc_np(y_true, y_prob)
     return {"accuracy": acc, "sensitivity": sens, "specificity": spec, "precision": prec, "f1_score": f1, "roc_auc": auc}
 
 def bootstrap_ci(y_true, y_prob, threshold=0.5, n_boot=1000, seed=42):
@@ -841,17 +1019,17 @@ def bootstrap_ci(y_true, y_prob, threshold=0.5, n_boot=1000, seed=42):
             metrics[k].append(m[k])
     return {k: (np.percentile(v, 2.5), np.percentile(v, 97.5)) for k, v in metrics.items()}
 
-# Models to compare
-p_avg_test = 0.5 * (p_resnet_test + p_dense_test)
-p_fuzzy_test = fuzzy_engine.predict_proba(p_resnet_test, p_dense_test)
-p_pso_fuzzy_test = pso_fuzzy_engine.predict_proba(p_resnet_test, p_dense_test)
+p_avg_test = (p_resnet_test + p_dense_test + p_conv_test) / 3.0
+p_fuzzy_test = fuzzy_engine.predict_proba(p_resnet_test, p_dense_test, p_conv_test)
+p_pso_fuzzy_test = pso_fuzzy_engine.predict_proba(p_resnet_test, p_dense_test, p_conv_test)
 
 benchmarks = {
     "ResNet-101": (p_resnet_test, 0.50),
     "DenseNet-201": (p_dense_test, 0.50),
-    "Simple Average": (p_avg_test, 0.50),
+    "ConvNeXt-Small": (p_conv_test, 0.50),
+    "Simple Average (3-Model)": (p_avg_test, 0.50),
     f"Fuzzy Fusion (tau={best_tau:.2f})": (p_fuzzy_test, best_tau),
-    f"PSO-Fuzzy Fusion (tau={pso_tau:.2f})": (p_pso_fuzzy_test, pso_tau)
+    f"PSO-Fuzzy Fusion (tau={pso_tau:.2f})": (p_pso_fuzzy_test, pso_tau),
 }
 
 final_results = {}
@@ -872,17 +1050,16 @@ for name, (prob, th) in benchmarks.items():
 
 print("=" * 116)
 
-# Save JSON results
 with open("./benchmark_results.json", "w") as f:
     json.dump({k: {m_k: float(m_v) for m_k, m_v in v["metrics"].items()} for k, v in final_results.items()}, f, indent=2)
 print("Saved final benchmark results to ./benchmark_results.json")
 """)
 
     # -------------------------------------------------------------
-    # SECTION 10: PUBLICATION FIGURES
+    # SECTION 10: PUBLICATION FIGURES & EXPLAINABLE AI (XAI) SUITE
     # -------------------------------------------------------------
     add_md("""## 10. Publication-Quality Diagnostic Plots
-Generates the PSO Convergence Curve, PSO-Optimized Fuzzy Membership Curves, Confusion Matrix, and ROC Curves.""")
+Generates the PSO Convergence Curve, PSO-Optimized Fuzzy Membership Curves, Confusion Matrix, and 3-Backbone + Fuzzy ROC Curves.""")
 
     add_code("""fig, axes = plt.subplots(2, 2, figsize=(14, 10))
 
@@ -890,7 +1067,7 @@ Generates the PSO Convergence Curve, PSO-Optimized Fuzzy Membership Curves, Conf
 axes[0, 0].plot(range(1, len(pso_history) + 1), pso_history, color="#16a085", lw=2.2, marker="o", markersize=3)
 axes[0, 0].set_title("PSO Swarm Convergence (Validation Fitness)", fontsize=12, fontweight="bold")
 axes[0, 0].set_xlabel("Iteration")
-axes[0, 0].set_ylabel("Best Fitness (F1 + AUC + Sens - Brier)")
+axes[0, 0].set_ylabel("Best Fitness (Acc + F1 + AUC + Youden - Brier)")
 axes[0, 0].grid(alpha=0.3)
 
 # 2. PSO-Optimized Fuzzy Membership Functions Plot
@@ -898,7 +1075,10 @@ y_vals = np.linspace(0, 1, 200)
 axes[0, 1].plot(y_vals, pso_fuzzy_engine._mu_low(y_vals), label="Low (Normal)", color="#2b5c8f", lw=2)
 axes[0, 1].plot(y_vals, pso_fuzzy_engine._mu_med(y_vals), label="Medium (Uncertain)", color="#d97724", lw=2, linestyle="--")
 axes[0, 1].plot(y_vals, pso_fuzzy_engine._mu_high(y_vals), label="High (Osteo)", color="#c0392b", lw=2)
-axes[0, 1].set_title("PSO-Optimized Fuzzy Membership Functions", fontsize=12, fontweight="bold")
+axes[0, 1].set_title(
+    f"PSO Fuzzy Sets (w=[{pso_fuzzy_engine.weights[0]:.2f}, {pso_fuzzy_engine.weights[1]:.2f}, {pso_fuzzy_engine.weights[2]:.2f}])",
+    fontsize=12, fontweight="bold"
+)
 axes[0, 1].set_xlabel("Predicted Probability P(Osteoporosis)")
 axes[0, 1].set_ylabel("Degree of Membership mu(P)")
 axes[0, 1].legend()
@@ -931,16 +1111,21 @@ axes[1, 1].legend(loc="lower right", fontsize=8.5)
 axes[1, 1].grid(alpha=0.3)
 
 plt.tight_layout()
-plt.savefig("./publication_figures.png", dpi=300)
+plt.savefig("./publication_figures.png", dpi=220, bbox_inches="tight")
 plt.show()
-print("Figure saved as ./publication_figures.png (300 DPI publication quality)")
+plt.close(fig)
+print("Figure saved as ./publication_figures.png (publication quality)")
 """)
 
-    add_md("""### 10.1 Grad-CAM Visual Explainability (ResNet-101 vs DenseNet-201)
-Generates post-hoc **Gradient-weighted Class Activation Maps (Grad-CAM)** on representative holdout test radiographs (2 Normal, 2 Osteoporosis) to verify both backbones attend to anatomical bone structures (trabecular bone and cortical margins) rather than background artifacts. Models are loaded sequentially to preserve Colab T4 VRAM.""")
+    add_md("""### 10.1 Clinical Explainable AI (XAI) Suite: Grad-CAM++, SmoothGrad, Fuzzy Rule Trace & Faithfulness
+Provides multi-layered explainability across all 3 backbones (`ResNet-101`, `DenseNet-201`, `ConvNeXt-Small`):
+1. **Grad-CAM++:** Higher-order positive-gradient spatial attribution highlighting distal femur, joint space, and tibial cortex.
+2. **SmoothGrad Saliency:** Pixel-level trabecular micro-texture sensitivity averaged across noisy perturbations.
+3. **Reliability-Weighted Consensus XAI & Quantitative Faithfulness:** Computes **Anatomical Core Focus %** and **Top-20% Occlusion Deletion Drop** (verifying prediction sensitivity when highlighted bone areas are occluded).
+4. **Fuzzy Rule Audit:** Prints the exact top Mamdani linguistic rules fired and inter-backbone agreement score for every radiograph.""")
 
-    add_code("""class GradCAM:
-    \"\"\"Lightweight pure-PyTorch Grad-CAM compatible with ResNet-101 and DenseNet-201.\"\"\"
+    add_code("""class GradCAMPlusPlus:
+    \"\"\"Pure-PyTorch Grad-CAM++ compatible with ResNet, DenseNet, and ConvNeXt.\"\"\"
     def __init__(self, model: nn.Module, target_layer: nn.Module):
         self.model = model
         self.activations = None
@@ -949,8 +1134,9 @@ Generates post-hoc **Gradient-weighted Class Activation Maps (Grad-CAM)** on rep
 
     def _hook(self, module, inp, out):
         self.activations = out.detach()
-        out.register_hook(lambda g: setattr(self, "gradients", g.detach()))
-        return out.clone()  # Protects `out` from downstream inplace ReLU in DenseNet-201
+        if out.requires_grad:
+            out.register_hook(lambda g: setattr(self, "gradients", g.detach()))
+        return out.clone()
 
     def generate(self, x: torch.Tensor, class_idx: int = 1):
         self.model.eval()
@@ -961,108 +1147,235 @@ Generates post-hoc **Gradient-weighted Class Activation Maps (Grad-CAM)** on rep
             prob = float(torch.softmax(logits, dim=1)[0, class_idx].item())
             logits[0, class_idx].backward()
 
-        weights = self.gradients.mean(dim=(2, 3), keepdim=True)
-        cam = torch.relu((weights * self.activations).sum(dim=1, keepdim=True))
+        A = self.activations
+        G = self.gradients
+        if A is None or G is None:
+            return np.zeros(x.shape[2:], dtype=np.float32), prob
+        grad_2 = G * G
+        grad_3 = grad_2 * G
+        denom = 2.0 * grad_2 + (A * grad_3).sum(dim=(2, 3), keepdim=True) + 1e-8
+        denom = torch.where(denom != 0.0, denom, torch.ones_like(denom))
+        alphas = grad_2 / denom
+        weights = (alphas * torch.relu(G)).sum(dim=(2, 3), keepdim=True)
+        cam = torch.relu((weights * A).sum(dim=1, keepdim=True))
         cam = torch.nn.functional.interpolate(cam, size=x.shape[2:], mode="bilinear", align_corners=False)
         cam_np = cam[0, 0].cpu().numpy()
-        cam_np = (cam_np - cam_np.min()) / (cam_np.max() - cam_np.min() + 1e-8)
-        return cam_np, prob
+        return (cam_np - cam_np.min()) / (cam_np.max() - cam_np.min() + 1e-8), prob
 
     def close(self):
         self._fh.remove()
 
-def overlay_gradcam(rgb_uint8: np.ndarray, cam_np: np.ndarray, alpha: float = 0.40) -> np.ndarray:
-    heatmap = cv2.applyColorMap(np.uint8(255 * cam_np), cv2.COLORMAP_JET)
-    heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
-    return np.uint8((1.0 - alpha) * rgb_uint8 + alpha * heatmap)
+def compute_smoothgrad(model: nn.Module, x: torch.Tensor, class_idx: int = 1, n_samples: int = 10, sigma: float = 0.10) -> np.ndarray:
+    model.eval()
+    total_grad = torch.zeros_like(x)
+    with torch.enable_grad():
+        for _ in range(n_samples):
+            noisy = (x.detach() + torch.randn_like(x) * sigma).requires_grad_(True)
+            logits = model(noisy)
+            model.zero_grad(set_to_none=True)
+            logits[0, class_idx].backward()
+            total_grad += noisy.grad.detach().abs()
+    sal = total_grad.mean(dim=1)[0].cpu().numpy()
+    p99 = np.percentile(sal, 99.0) + 1e-8
+    sal = np.clip(sal / p99, 0.0, 1.0)
+    return cv2.GaussianBlur(sal.astype(np.float32), (5, 5), 0)
+
+def overlay_heatmap(rgb_uint8: np.ndarray, cam_np: np.ndarray, alpha: float = 0.42, cmap: int = cv2.COLORMAP_JET) -> np.ndarray:
+    hm = cv2.cvtColor(cv2.applyColorMap(np.uint8(255 * np.clip(cam_np, 0, 1)), cmap), cv2.COLOR_BGR2RGB)
+    return np.uint8((1.0 - alpha) * rgb_uint8 + alpha * hm)
+
+def compute_anatomical_focus(cam_np: np.ndarray) -> float:
+    h, w = cam_np.shape
+    y0, y1 = int(0.18 * h), int(0.82 * h)
+    x0, x1 = int(0.18 * w), int(0.82 * w)
+    total = float(np.sum(cam_np) + 1e-8)
+    core = float(np.sum(cam_np[y0:y1, x0:x1]))
+    return core / total
+
+def mask_top_region(x: torch.Tensor, cam_np: np.ndarray, top_frac: float = 0.20) -> torch.Tensor:
+    thresh = np.quantile(cam_np, 1.0 - top_frac)
+    mask = torch.from_numpy((cam_np >= thresh).astype(np.float32)).to(x.device)[None, None, :, :]
+    return x * (1.0 - mask)
+
+try:
+    from IPython import get_ipython as _xai_get_ipython
+    if _xai_get_ipython() is not None:
+        _xai_get_ipython().run_line_magic("matplotlib", "inline")
+except Exception:
+    pass
+
+import glob as _xai_glob
+import csv as _xai_csv
+
+def _xai_find_file(fname: str) -> Optional[str]:
+    cands = [f"./{fname}", f"./checkpoints/{fname}", f"/content/drive/MyDrive/Osteoporosis_Models/{fname}"]
+    if os.path.exists("/kaggle/input"):
+        cands.extend(sorted(_xai_glob.glob(f"/kaggle/input/**/{fname}", recursive=True)))
+    return next((p for p in cands if os.path.exists(p)), None)
+
+if "pso_fuzzy_engine" not in globals() or "pso_tau" not in globals():
+    _cfg_p = _xai_find_file("pso_fuzzy_config.json")
+    if _cfg_p and "FuzzyFusionEngine" in globals():
+        _cfg = json.load(open(_cfg_p, "r"))
+        pso_fuzzy_engine = FuzzyFusionEngine(
+            _cfg["low_bounds"], _cfg["med_bounds"], _cfg["high_bounds"],
+            _cfg.get("softmax_temp", 4.0), weights=_cfg.get("weights", (1/3, 1/3, 1/3))
+        )
+        pso_tau = float(_cfg["tau"])
+    else:
+        raise RuntimeError("Missing pso_fuzzy_engine/pso_fuzzy_config.json. Run Section 8 first.")
+
+if "splits" not in globals() or not splits.get("test"):
+    _test_csv = _xai_find_file("test.csv")
+    if _test_csv:
+        _test_rows = []
+        with open(_test_csv, "r", newline="") as _f:
+            for _r in _xai_csv.DictReader(_f):
+                if os.path.exists(_r["filepath"]):
+                    _test_rows.append((_r["filepath"], int(_r["label"]), _r["class_name"]))
+        splits = {"test": _test_rows}
+    if "splits" not in globals() or not splits.get("test"):
+        raise RuntimeError("Missing test split (`splits['test']`). Run Sections 3-4 first.")
+
+_xai_tensor_tf = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+])
 
 # Select 2 Normal + 2 Osteoporosis samples from holdout test split
-norm_samples = [s for s in splits["test"] if s[1] == 0][:2]
-ost_samples = [s for s in splits["test"] if s[1] == 1][:2]
-cam_samples = norm_samples + ost_samples
-
+cam_samples = [s for s in splits["test"] if s[1] == 0][:2] + [s for s in splits["test"] if s[1] == 1][:2]
 cam_inputs, cam_rgbs, cam_meta = [], [], []
 for img_path, lbl, cls_name in cam_samples:
-    pil_img = Image.open(img_path).convert("RGB")
-    clahe_224 = clahe_transform(roi_extractor(pil_img).resize((224, 224)))
-    cam_rgbs.append(np.asarray(clahe_224))
-    cam_inputs.append(eval_transform(pil_img).unsqueeze(0).to(device))
-    cam_meta.append((os.path.basename(img_path), cls_name))
+    with Image.open(img_path) as im:
+        proc_pil = preprocess_roi(im.convert("RGB"))
+    cam_rgbs.append(np.asarray(proc_pil))
+    cam_inputs.append(_xai_tensor_tf(proc_pil).unsqueeze(0).to(device))
+    cam_meta.append((os.path.basename(img_path), cls_name, int(lbl)))
 
-# Sequential Grad-CAM extraction: ResNet-101 first, then DenseNet-201
+_res_ckpt = _xai_find_file("best_resnet101.pth")
+_den_ckpt = _xai_find_file("best_densenet201.pth")
+_cnx_ckpt = _xai_find_file("best_convnext_small.pth")
+if not (_res_ckpt and _den_ckpt and _cnx_ckpt):
+    raise FileNotFoundError("Missing model checkpoints for XAI! Run Sections 6-7 or ensure checkpoints are available.")
+
+# Extract Grad-CAM++ sequentially across all 3 backbones + SmoothGrad on DenseNet-201
 res_cams, res_probs = [], []
-_res_m = build_resnet101().to(device)
-_res_m.load_state_dict(torch.load("./checkpoints/best_resnet101.pth", map_location=device))
-_gcam_r = GradCAM(_res_m, _res_m.layer4[-1])
+_res_m = (build_resnet101(pretrained=False) if "build_resnet101" in globals() else build_eval_resnet()).to(device)
+_res_m.load_state_dict(torch.load(_res_ckpt, map_location=device))
+_gc_r = GradCAMPlusPlus(_res_m, _res_m.layer4[-1])
 for x_in in cam_inputs:
-    c_r, p_r = _gcam_r.generate(x_in, class_idx=1)
+    c_r, p_r = _gc_r.generate(x_in, class_idx=1)
     res_cams.append(c_r); res_probs.append(p_r)
-_gcam_r.close(); del _res_m; gc.collect()
-if device.type == "cuda": torch.cuda.empty_cache()
+_gc_r.close()
 
-den_cams, den_probs = [], []
-_den_m = build_densenet201().to(device)
-_den_m.load_state_dict(torch.load("./checkpoints/best_densenet201.pth", map_location=device))
-_gcam_d = GradCAM(_den_m, _den_m.features.norm5)
+den_cams, den_probs, smooth_maps = [], [], []
+_den_m = (build_densenet201(pretrained=False) if "build_densenet201" in globals() else build_eval_densenet()).to(device)
+_den_m.load_state_dict(torch.load(_den_ckpt, map_location=device))
+_gc_d = GradCAMPlusPlus(_den_m, _den_m.features.norm5)
 for x_in in cam_inputs:
-    c_d, p_d = _gcam_d.generate(x_in, class_idx=1)
+    c_d, p_d = _gc_d.generate(x_in, class_idx=1)
     den_cams.append(c_d); den_probs.append(p_d)
-_gcam_d.close(); del _den_m; gc.collect()
-if device.type == "cuda": torch.cuda.empty_cache()
+_gc_d.close()
+for x_in in cam_inputs:
+    smooth_maps.append(compute_smoothgrad(_den_m, x_in, class_idx=1))
 
+cnx_cams, cnx_probs = [], []
+_cnx_m = (build_convnext_small(pretrained=False) if "build_convnext_small" in globals() else build_eval_convnext()).to(device)
+_cnx_m.load_state_dict(torch.load(_cnx_ckpt, map_location=device))
+_gc_c = GradCAMPlusPlus(_cnx_m, _cnx_m.features[-1])
+for x_in in cam_inputs:
+    c_c, p_c = _gc_c.generate(x_in, class_idx=1)
+    cnx_cams.append(c_c); cnx_probs.append(p_c)
+_gc_c.close()
+
+# Compute Top-20% Occlusion Faithfulness Verification + Anatomical Core Focus
+w_r, w_d, w_c = pso_fuzzy_engine.weights
+xai_report = []
 n_rows = len(cam_samples)
-fig, axes = plt.subplots(n_rows, 3, figsize=(12, 3.6 * n_rows))
+fig, axes = plt.subplots(n_rows, 5, figsize=(22, 3.8 * n_rows))
 if n_rows == 1:
     axes = axes[None, :]
 
+print("=" * 100)
+print("EXPLAINABLE AI (XAI) CLINICAL ATTRIBUTION & FAITHFULNESS REPORT")
+print("=" * 100)
 for idx in range(n_rows):
-    fname, true_cls = cam_meta[idx]
-    p_fuz_i = float(pso_fuzzy_engine.predict_proba(res_probs[idx], den_probs[idx])[0])
+    fname, true_cls, _ = cam_meta[idx]
+    cons = w_r * res_cams[idx] + w_d * den_cams[idx] + w_c * cnx_cams[idx]
+    cons = (cons - cons.min()) / (cons.max() - cons.min() + 1e-8)
+    focus_pct = compute_anatomical_focus(cons) * 100.0
+
+    # Occlusion check (mask top-20% consensus CAM pixels and re-score ensemble)
+    x_masked = mask_top_region(cam_inputs[idx], cons, top_frac=0.20)
+    with torch.no_grad():
+        pr_m = float(torch.softmax(_res_m(x_masked), dim=1)[0, 1].item())
+        pd_m = float(torch.softmax(_den_m(x_masked), dim=1)[0, 1].item())
+        pc_m = float(torch.softmax(_cnx_m(x_masked), dim=1)[0, 1].item())
+    p_fuz_orig = float(pso_fuzzy_engine.predict_proba(res_probs[idx], den_probs[idx], cnx_probs[idx])[0])
+    p_fuz_mask = float(pso_fuzzy_engine.predict_proba(pr_m, pd_m, pc_m)[0])
+    del_drop = p_fuz_orig - p_fuz_mask
+    exp = pso_fuzzy_engine.explain_sample(res_probs[idx], den_probs[idx], cnx_probs[idx], top_k=2)
+
+    pred_cls = "OSTEOPOROSIS" if p_fuz_orig >= pso_tau else "NORMAL"
+    print(f"[{fname}] True={true_cls} | Pred={pred_cls} ({p_fuz_orig*100:.1f}%) | Focus={focus_pct:.1f}% | Top20%-Del Delta={del_drop:+.3f} | AgreementStd={exp['agreement_std']:.3f}")
+    for s_val, r_str in exp["top_rules"]:
+        print(f"    -> Rule ({s_val:.2f}): {r_str}")
+
+    xai_report.append({
+        "filename": fname, "true_class": true_cls, "pred_class": pred_cls,
+        "p_resnet": res_probs[idx], "p_densenet": den_probs[idx], "p_convnext": cnx_probs[idx],
+        "p_pso_fuzzy": p_fuz_orig, "anatomical_focus_pct": focus_pct,
+        "occlusion_top20_delta": del_drop, "top_rules": exp["top_rules"]
+    })
 
     axes[idx, 0].imshow(cam_rgbs[idx])
-    axes[idx, 0].set_title(f"True: {true_cls}\\n({fname})", fontsize=10, fontweight="bold")
-    axes[idx, 0].axis("off")
+    axes[idx, 0].set_title(f"True: {true_cls}\\n({fname})", fontsize=9.5, fontweight="bold")
+    axes[idx, 1].imshow(overlay_heatmap(cam_rgbs[idx], res_cams[idx]))
+    axes[idx, 1].set_title(f"ResNet-101 Grad-CAM++\\nP(Osteo)={res_probs[idx]*100:.1f}%", fontsize=9.5)
+    axes[idx, 2].imshow(overlay_heatmap(cam_rgbs[idx], den_cams[idx]))
+    axes[idx, 2].set_title(f"DenseNet-201 Grad-CAM++\\nP(Osteo)={den_probs[idx]*100:.1f}%", fontsize=9.5)
+    axes[idx, 3].imshow(overlay_heatmap(cam_rgbs[idx], cnx_cams[idx]))
+    axes[idx, 3].set_title(f"ConvNeXt-Small Grad-CAM++\\nP(Osteo)={cnx_probs[idx]*100:.1f}%", fontsize=9.5)
+    axes[idx, 4].imshow(overlay_heatmap(cam_rgbs[idx], 0.65 * cons + 0.35 * smooth_maps[idx], cmap=cv2.COLORMAP_INFERNO))
+    axes[idx, 4].set_title(f"Consensus XAI + SmoothGrad\\nFuzzy={p_fuz_orig*100:.1f}% | Focus={focus_pct:.0f}%", fontsize=9.5, fontweight="bold")
+    for c_i in range(5):
+        axes[idx, c_i].axis("off")
 
-    axes[idx, 1].imshow(overlay_gradcam(cam_rgbs[idx], res_cams[idx]))
-    axes[idx, 1].set_title(f"ResNet-101 Grad-CAM\\nP(Osteo) = {res_probs[idx]*100:.1f}%", fontsize=10)
-    axes[idx, 1].axis("off")
-
-    axes[idx, 2].imshow(overlay_gradcam(cam_rgbs[idx], den_cams[idx]))
-    axes[idx, 2].set_title(f"DenseNet-201 Grad-CAM\\nP(Osteo)={den_probs[idx]*100:.1f}% | PSO-Fuzzy={p_fuz_i*100:.1f}%", fontsize=10)
-    axes[idx, 2].axis("off")
+del _res_m, _den_m, _cnx_m; gc.collect()
+if device.type == "cuda": torch.cuda.empty_cache()
 
 plt.tight_layout()
-plt.savefig("./gradcam_explainability.png", dpi=300)
+plt.savefig("./gradcam_explainability.png", dpi=220, bbox_inches="tight")
 plt.show()
-print("Saved Grad-CAM visualization to ./gradcam_explainability.png (300 DPI)")
+plt.close(fig)
+with open("./xai_faithfulness_report.json", "w") as xf:
+    json.dump(xai_report, xf, indent=2)
+print("Saved multi-backbone XAI figure to ./gradcam_explainability.png and ./xai_faithfulness_report.json")
 """)
 
     # -------------------------------------------------------------
     # SECTION 11: SAVE, PACKAGE & BACKUP EXPERIMENTAL ARTIFACTS
     # -------------------------------------------------------------
     add_md("""## 11. Export & Persist Experimental Artifacts (Kaggle Output / Google Drive)
-Packages all checkpoints, PSO config, benchmark metrics, and 300 DPI figures into a single `.zip`:
-- **On Kaggle:** Saved directly in `/kaggle/working/` (persists automatically when you click **Save Version → Save & Run All**, plus provides a clickable download link).
-- **On Google Colab:** Automatically backs up to Google Drive and triggers a browser download.""")
+Packages all 3 model checkpoints, PSO-Fuzzy config, benchmark metrics, XAI faithfulness report, and 300 DPI figures into a single `.zip`.""")
 
     add_code("""import os
 import sys
 
 zip_name = "osteoporosis_experiment_artifacts.zip"
-!zip -q -r "{zip_name}" checkpoints/ benchmark_results.json pso_fuzzy_config.json publication_figures.png gradcam_explainability.png
+!zip -q -r "{zip_name}" checkpoints/ benchmark_results.json pso_fuzzy_config.json xai_faithfulness_report.json publication_figures.png gradcam_explainability.png manifests/
 print(f"Artifacts successfully packaged at ./{zip_name}")
 
-IS_KAGGLE = os.path.exists("/kaggle/input")
-IS_COLAB = ("google.colab" in sys.modules) or os.path.exists("/content/sample_data")
+IS_KAGGLE = os.path.exists("/kaggle/input") or bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE"))
+IS_COLAB = (not IS_KAGGLE) and (("google.colab" in sys.modules) or os.path.exists("/content/sample_data"))
 
 if IS_KAGGLE:
     print("=" * 70)
     print("KAGGLE OUTPUT READY (/kaggle/working/):")
-    print("   - checkpoints/best_resnet101.pth & checkpoints/best_densenet201.pth")
-    print("   - pso_fuzzy_config.json & benchmark_results.json")
+    print("   - checkpoints/best_resnet101.pth, best_densenet201.pth, best_convnext_small.pth")
+    print("   - pso_fuzzy_config.json, benchmark_results.json, xai_faithfulness_report.json")
     print("   - publication_figures.png & gradcam_explainability.png")
     print(f"   - {zip_name}")
-    print("Tip: Click 'Save Version -> Save & Run All' to save outputs permanently.")
     print("=" * 70)
     try:
         from IPython.display import FileLink, display
@@ -1078,6 +1391,7 @@ elif IS_COLAB:
         !cp -r checkpoints/* "{DRIVE_MODEL_DIR}/"
         !cp benchmark_results.json "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
         !cp pso_fuzzy_config.json "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
+        !cp xai_faithfulness_report.json "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
         !cp publication_figures.png "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
         !cp gradcam_explainability.png "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
         print(f"✅ Models permanently saved to Google Drive: {DRIVE_MODEL_DIR}")
@@ -1090,7 +1404,7 @@ elif IS_COLAB:
     # SECTION 12: FAST LOADER (KAGGLE & COLAB)
     # -------------------------------------------------------------
     add_md("""## 12. Fast Loader for Future Sessions (Skip Training in 2 Seconds!)
-Reloads saved weights from `/kaggle/working/checkpoints`, `/kaggle/input/...` (if saved as a Kaggle Dataset), or Google Drive without retraining.""")
+Reloads all 3 saved checkpoints (`ResNet-101`, `DenseNet-201`, `ConvNeXt-Small`) from `/kaggle/working/checkpoints`, `/kaggle/input/...`, or Google Drive.""")
 
     add_code("""import os
 import sys
@@ -1098,7 +1412,7 @@ import glob
 import torch
 import torch.nn as nn
 from torchvision import transforms, models
-from PIL import Image
+from PIL import Image, ImageOps
 import numpy as np
 import matplotlib.pyplot as plt
 try:
@@ -1107,11 +1421,13 @@ except ImportError:
     import subprocess
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "opencv-python-headless"])
     import cv2
+cv2.setNumThreads(0)
 
-IS_KAGGLE = os.path.exists("/kaggle/input")
-IS_COLAB = ("google.colab" in sys.modules) or os.path.exists("/content/sample_data")
+IS_KAGGLE = os.path.exists("/kaggle/input") or bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE"))
+IS_COLAB = (not IS_KAGGLE) and (("google.colab" in sys.modules) or os.path.exists("/content/sample_data"))
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 DRIVE_MODEL_DIR = "/content/drive/MyDrive/Osteoporosis_Models"
+IMG_SIZE = 288
 
 if IS_COLAB and not os.path.exists("/content/drive/MyDrive"):
     try:
@@ -1121,28 +1437,48 @@ if IS_COLAB and not os.path.exists("/content/drive/MyDrive"):
         pass
 
 class KneeJointROIExtractor:
-    def __init__(self, min_keep_w=0.55, min_keep_h=0.60):
-        self.min_keep_w = min_keep_w
-        self.min_keep_h = min_keep_h
+    def __init__(self, min_area_ratio=0.015, pad_px=6):
+        self.min_area_ratio = min_area_ratio
+        self.pad_px = pad_px
 
     def __call__(self, img):
-        gray = np.asarray(img.convert("L"), dtype=np.float32)
+        gray = np.asarray(img.convert("L"), dtype=np.uint8)
         h, w = gray.shape
         if h < 32 or w < 32:
             return img
-        c_mean = float(gray[:, int(0.30 * w):max(int(0.30 * w) + 1, int(0.70 * w))].mean())
-        col_thresh = max(18.0, 0.28 * c_mean)
-        col_valid = (gray.std(axis=0) > 6.0) & (gray.mean(axis=0) > col_thresh) & (gray.mean(axis=0) < 245.0)
-        row_valid = (gray.std(axis=1) > 4.0) & (gray.mean(axis=1) > 12.0) & (gray.mean(axis=1) < 245.0)
-        xs, ys = np.where(col_valid)[0], np.where(row_valid)[0]
-        x0, x1 = (int(xs[0]), int(xs[-1]) + 1) if len(xs) > 0 else (0, w)
-        y0, y1 = (int(ys[0]), int(ys[-1]) + 1) if len(ys) > 0 else (0, h)
-        if (x1 - x0) < self.min_keep_w * w: x0, x1 = 0, w
-        if (y1 - y0) < self.min_keep_h * h: y0, y1 = 0, h
+        fg = ((gray > 18) & (gray < 252)).astype(np.uint8)
+        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+        min_area = max(32.0, self.min_area_ratio * h * w)
+        valid_ids = [i for i in range(1, n_lbl) if stats[i, cv2.CC_STAT_AREA] >= min_area]
+        if valid_ids:
+            x0 = max(0, min(int(stats[i, cv2.CC_STAT_LEFT]) for i in valid_ids) - self.pad_px)
+            y0 = max(0, min(int(stats[i, cv2.CC_STAT_TOP]) for i in valid_ids) - self.pad_px)
+            x1 = min(w, max(int(stats[i, cv2.CC_STAT_LEFT] + stats[i, cv2.CC_STAT_WIDTH]) for i in valid_ids) + self.pad_px)
+            y1 = min(h, max(int(stats[i, cv2.CC_STAT_TOP] + stats[i, cv2.CC_STAT_HEIGHT]) for i in valid_ids) + self.pad_px)
+        else:
+            ys, xs = np.where(fg > 0)
+            if len(xs) == 0 or len(ys) == 0:
+                return img
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
+        if (x1 - x0) < 0.20 * w or (y1 - y0) < 0.30 * h:
+            return img
         return img.crop((x0, y0, x1, y1))
 
+class PadToSquare:
+    def __call__(self, img):
+        w, h = img.size
+        if w == h:
+            return img
+        arr = np.asarray(img)
+        border_vals = np.concatenate([arr[0, :].ravel(), arr[-1, :].ravel(), arr[:, 0].ravel(), arr[:, -1].ravel()])
+        fill_val = int(np.clip(np.median(border_vals), 0, 40))
+        side = max(w, h)
+        pl, pt = (side - w) // 2, (side - h) // 2
+        return ImageOps.expand(img, border=(pl, pt, side - w - pl, side - h - pt), fill=(fill_val, fill_val, fill_val))
+
 class RadiographicCLAHE:
-    def __init__(self, clip_limit=1.0, tile_grid_size=(8, 8), blend_alpha=0.20):
+    def __init__(self, clip_limit=2.0, tile_grid_size=(8, 8), blend_alpha=0.65):
         self.clip_limit = clip_limit
         self.tile_grid_size = tile_grid_size
         self.blend_alpha = blend_alpha
@@ -1155,64 +1491,64 @@ class RadiographicCLAHE:
         l_blended = cv2.addWeighted(l_enhanced, self.blend_alpha, l_chan, 1.0 - self.blend_alpha, 0)
         return Image.fromarray(cv2.cvtColor(cv2.merge((l_blended, a_chan, b_chan)), cv2.COLOR_LAB2RGB))
 
-# Preprocessing (ROI Extraction + CLAHE)
+preprocess_roi = transforms.Compose([
+    KneeJointROIExtractor(),
+    PadToSquare(),
+    transforms.Resize((IMG_SIZE, IMG_SIZE), interpolation=transforms.InterpolationMode.BICUBIC),
+    RadiographicCLAHE(clip_limit=2.0, tile_grid_size=(8, 8), blend_alpha=0.65),
+])
 eval_transform = transforms.Compose([
-    KneeJointROIExtractor(min_keep_w=0.55, min_keep_h=0.60),
-    transforms.Resize((224, 224)),
-    RadiographicCLAHE(clip_limit=1.0, tile_grid_size=(8, 8), blend_alpha=0.20),
+    preprocess_roi,
     transforms.ToTensor(),
     transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
 ])
 
+def _make_head(in_f):
+    return nn.Sequential(nn.Dropout(0.30), nn.Linear(in_f, 256), nn.GELU(), nn.LayerNorm(256), nn.Dropout(0.15), nn.Linear(256, 2))
+
 def build_eval_resnet():
-    m = models.resnet101(weights=None)
-    m.fc = nn.Sequential(
-        nn.Dropout(0.3), nn.Linear(m.fc.in_features, 256), nn.ReLU(),
-        nn.BatchNorm1d(256), nn.Dropout(0.15), nn.Linear(256, 2)
-    )
-    return m
+    m = models.resnet101(weights=None); m.fc = _make_head(m.fc.in_features); return m
 
 def build_eval_densenet():
-    m = models.densenet201(weights=None)
-    m.classifier = nn.Sequential(
-        nn.Dropout(0.3), nn.Linear(m.classifier.in_features, 256), nn.ReLU(),
-        nn.BatchNorm1d(256), nn.Dropout(0.15), nn.Linear(256, 2)
-    )
-    return m
+    m = models.densenet201(weights=None); m.classifier = _make_head(m.classifier.in_features); return m
 
-# Auto-locate checkpoints across ./checkpoints, /kaggle/input, or Google Drive
+def build_eval_convnext():
+    m = models.convnext_small(weights=None); m.classifier[2] = _make_head(m.classifier[2].in_features); return m
+
 resnet_model = build_eval_resnet().to(device)
 densenet_model = build_eval_densenet().to(device)
+convnext_model = build_eval_convnext().to(device)
 
-res_candidates = ["./checkpoints/best_resnet101.pth", f"{DRIVE_MODEL_DIR}/best_resnet101.pth"]
-den_candidates = ["./checkpoints/best_densenet201.pth", f"{DRIVE_MODEL_DIR}/best_densenet201.pth"]
-if IS_KAGGLE:
-    res_candidates.extend(sorted(glob.glob("/kaggle/input/**/best_resnet101.pth", recursive=True)))
-    den_candidates.extend(sorted(glob.glob("/kaggle/input/**/best_densenet201.pth", recursive=True)))
+def _find_ckpt(fname):
+    cands = [f"./checkpoints/{fname}", f"{DRIVE_MODEL_DIR}/{fname}"]
+    if IS_KAGGLE:
+        cands.extend(sorted(glob.glob(f"/kaggle/input/**/{fname}", recursive=True)))
+    return next((p for p in cands if os.path.exists(p)), None)
 
-res_ckpt = next((p for p in res_candidates if os.path.exists(p)), None)
-den_ckpt = next((p for p in den_candidates if os.path.exists(p)), None)
+res_ckpt = _find_ckpt("best_resnet101.pth")
+den_ckpt = _find_ckpt("best_densenet201.pth")
+cnx_ckpt = _find_ckpt("best_convnext_small.pth")
 
-if res_ckpt and den_ckpt:
-    resnet_model.load_state_dict(torch.load(res_ckpt, map_location=device))
-    densenet_model.load_state_dict(torch.load(den_ckpt, map_location=device))
-    resnet_model.eval()
-    densenet_model.eval()
+if res_ckpt and den_ckpt and cnx_ckpt:
+    resnet_model.load_state_dict(torch.load(res_ckpt, map_location=device)); resnet_model.eval()
+    densenet_model.load_state_dict(torch.load(den_ckpt, map_location=device)); densenet_model.eval()
+    convnext_model.load_state_dict(torch.load(cnx_ckpt, map_location=device)); convnext_model.eval()
     print("=" * 65)
-    print("🎉 SUCCESS: Loaded trained models in 2 seconds!")
-    print(f"   Loaded: {res_ckpt}")
-    print(f"   Loaded: {den_ckpt}")
+    print("🎉 SUCCESS: Loaded all 3 trained models in 2 seconds!")
+    print(f"   ResNet:   {res_ckpt}")
+    print(f"   DenseNet: {den_ckpt}")
+    print(f"   ConvNeXt: {cnx_ckpt}")
     print("=" * 65)
 else:
     print("⚠️ Checkpoint files not found in ./checkpoints, /kaggle/input, or Google Drive. Run Sections 6–11 first.")
 """)
 
     # -------------------------------------------------------------
-    # SECTION 13: INTERACTIVE INFERENCE ON NEW IMAGES
+    # SECTION 13: INTERACTIVE INFERENCE + FULL EXPLAINABLE AI DEMO
     # -------------------------------------------------------------
-    add_md("""## 13. Test With Your Own New Images (Kaggle & Colab Diagnostic Demo)
-- **On Kaggle:** Either set `CUSTOM_IMAGE_PATHS = ["/kaggle/input/.../xray.jpg"]` below, upload images to `/kaggle/working/`, or leave empty to automatically demo on unseen `splits["test"]` radiographs.
-- **On Colab:** Prompts a file upload button automatically.""")
+    add_md("""## 13. Test With Your Own Images + Full Clinical XAI Panel (Kaggle & Colab)
+- **On Kaggle:** Use the interactive upload widget below, upload any image(s) to `/kaggle/working/`, or set `CUSTOM_IMAGE_PATHS = ["/path/to/xray.png"]` to run **Grad-CAM++**, **SmoothGrad**, **Top-20% Occlusion Faithfulness**, and **Mamdani Fuzzy Rule Explanations**.
+- **On Colab:** Prompts `files.upload()` automatically (or set `CUSTOM_IMAGE_PATHS`).""")
 
     add_code("""import os
 import io
@@ -1221,294 +1557,315 @@ import json
 import glob
 import numpy as np
 import matplotlib.pyplot as plt
-from PIL import Image
+from PIL import Image, ImageOps
 try:
     import cv2
 except ImportError:
     import subprocess
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "opencv-python-headless"])
     import cv2
+cv2.setNumThreads(0)
 import torch
 import torch.nn as nn
 from torchvision import transforms, models
 
-IS_KAGGLE = os.path.exists("/kaggle/input")
-IS_COLAB = ("google.colab" in sys.modules) or os.path.exists("/content/sample_data")
+IS_KAGGLE = os.path.exists("/kaggle/input") or bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE"))
+IS_COLAB = (not IS_KAGGLE) and (("google.colab" in sys.modules) or os.path.exists("/content/sample_data"))
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# Optional for Kaggle/Local: paste any image path(s) here to test them directly
+# Optional: paste custom image path(s) here to inspect specific radiographs
 CUSTOM_IMAGE_PATHS = []
+IMG_SIZE = 288
 
-class KneeJointROIExtractor:
-    def __init__(self, min_keep_w=0.55, min_keep_h=0.60):
-        self.min_keep_w = min_keep_w
-        self.min_keep_h = min_keep_h
+if "preprocess_roi" not in globals():
+    raise RuntimeError("Run Section 12 (Fast Loader) first to initialize preprocessing transforms & checkpoints.")
 
-    def __call__(self, img):
-        gray = np.asarray(img.convert("L"), dtype=np.float32)
-        h, w = gray.shape
-        if h < 32 or w < 32:
-            return img
-        c_mean = float(gray[:, int(0.30 * w):max(int(0.30 * w) + 1, int(0.70 * w))].mean())
-        col_thresh = max(18.0, 0.28 * c_mean)
-        col_valid = (gray.std(axis=0) > 6.0) & (gray.mean(axis=0) > col_thresh) & (gray.mean(axis=0) < 245.0)
-        row_valid = (gray.std(axis=1) > 4.0) & (gray.mean(axis=1) > 12.0) & (gray.mean(axis=1) < 245.0)
-        xs, ys = np.where(col_valid)[0], np.where(row_valid)[0]
-        x0, x1 = (int(xs[0]), int(xs[-1]) + 1) if len(xs) > 0 else (0, w)
-        y0, y1 = (int(ys[0]), int(ys[-1]) + 1) if len(ys) > 0 else (0, h)
-        if (x1 - x0) < self.min_keep_w * w: x0, x1 = 0, w
-        if (y1 - y0) < self.min_keep_h * h: y0, y1 = 0, h
-        return img.crop((x0, y0, x1, y1))
+if "resnet_model" not in globals() or "densenet_model" not in globals() or "convnext_model" not in globals():
+    res_p = next((p for p in ["./checkpoints/best_resnet101.pth", "/content/drive/MyDrive/Osteoporosis_Models/best_resnet101.pth"] + (sorted(glob.glob("/kaggle/input/**/best_resnet101.pth", recursive=True)) if IS_KAGGLE else []) if os.path.exists(p)), None)
+    den_p = next((p for p in ["./checkpoints/best_densenet201.pth", "/content/drive/MyDrive/Osteoporosis_Models/best_densenet201.pth"] + (sorted(glob.glob("/kaggle/input/**/best_densenet201.pth", recursive=True)) if IS_KAGGLE else []) if os.path.exists(p)), None)
+    cnx_p = next((p for p in ["./checkpoints/best_convnext_small.pth", "/content/drive/MyDrive/Osteoporosis_Models/best_convnext_small.pth"] + (sorted(glob.glob("/kaggle/input/**/best_convnext_small.pth", recursive=True)) if IS_KAGGLE else []) if os.path.exists(p)), None)
+    if not (res_p and den_p and cnx_p):
+        raise FileNotFoundError("Missing model checkpoints! Run Sections 6–7 or Section 12 first.")
+    resnet_model = build_eval_resnet().to(device); resnet_model.load_state_dict(torch.load(res_p, map_location=device)); resnet_model.eval()
+    densenet_model = build_eval_densenet().to(device); densenet_model.load_state_dict(torch.load(den_p, map_location=device)); densenet_model.eval()
+    convnext_model = build_eval_convnext().to(device); convnext_model.load_state_dict(torch.load(cnx_p, map_location=device)); convnext_model.eval()
 
-class RadiographicCLAHE:
-    def __init__(self, clip_limit=1.0, tile_grid_size=(8, 8), blend_alpha=0.20):
-        self.clip_limit = clip_limit
-        self.tile_grid_size = tile_grid_size
-        self.blend_alpha = blend_alpha
+if "FuzzyFusionEngine" not in globals():
+    class FuzzyFusionEngine:
+        TERMS = ("L", "M", "H")
+        def __init__(self, low_bounds=(0.15, 0.40), med_bounds=(0.25, 0.50, 0.75), high_bounds=(0.60, 0.85), softmax_temp=4.0, weights=(1/3, 1/3, 1/3), n_disc=101):
+            self.low_bounds, self.med_bounds, self.high_bounds = tuple(map(float, low_bounds)), tuple(map(float, med_bounds)), tuple(map(float, high_bounds))
+            self.softmax_temp = float(softmax_temp)
+            w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-4)
+            self.weights = tuple((w / np.sum(w)).tolist())
+            self.l_a, self.l_b = self.low_bounds; self.m_a, self.m_b, self.m_c = self.med_bounds; self.h_a, self.h_b = self.high_bounds
+            self.y_universe = np.linspace(0.0, 1.0, n_disc)
+            self.out_l, self.out_m, self.out_h = self._mu_low(self.y_universe), self._mu_med(self.y_universe), self._mu_high(self.y_universe)
+            self.c_min = float(np.sum(self.out_l * self.y_universe) / (np.sum(self.out_l) + 1e-9))
+            self.c_max = float(np.sum(self.out_h * self.y_universe) / (np.sum(self.out_h) + 1e-9))
+            wr, wd, wc = self.weights
+            self.rule_meta = [(a, b, c, 0 if (wr*a+wd*b+wc*c) < 0.75 else (2 if (wr*a+wd*b+wc*c) > 1.25 else 1)) for a in range(3) for b in range(3) for c in range(3)]
+        def _mu_low(self, x):
+            x = np.asarray(x, dtype=np.float64); r = np.ones_like(x); m = (x > self.l_a) & (x < self.l_b); r[m] = (self.l_b - x[m])/(self.l_b - self.l_a + 1e-9); r[x >= self.l_b] = 0.0; return np.clip(r, 0, 1)
+        def _mu_med(self, x):
+            x = np.asarray(x, dtype=np.float64); return np.clip(np.maximum(0.0, np.minimum((x-self.m_a)/(self.m_b-self.m_a+1e-9), (self.m_c-x)/(self.m_c-self.m_b+1e-9))), 0, 1)
+        def _mu_high(self, x):
+            x = np.asarray(x, dtype=np.float64); r = np.zeros_like(x); m = (x > self.h_a) & (x < self.h_b); r[m] = (x[m]-self.h_a)/(self.h_b-self.h_a+1e-9); r[x >= self.h_b] = 1.0; return np.clip(r, 0, 1)
+        def _fuzzify(self, p): return np.stack([self._mu_low(p), self._mu_med(p), self._mu_high(p)], axis=0)
+        def predict_proba(self, pr, pd, pc):
+            p1, p2, p3 = np.atleast_1d(np.asarray(pr, dtype=np.float64)), np.atleast_1d(np.asarray(pd, dtype=np.float64)), np.atleast_1d(np.asarray(pc, dtype=np.float64))
+            m1, m2, m3 = self._fuzzify(p1), self._fuzzify(p2), self._fuzzify(p3)
+            fs = [[], [], []]
+            for a, b, c, cons in self.rule_meta: fs[cons].append(np.minimum.reduce([m1[a], m2[b], m3[c]]))
+            fl = np.maximum.reduce(fs[0]) if fs[0] else np.zeros_like(p1); fm = np.maximum.reduce(fs[1]) if fs[1] else np.zeros_like(p1); fh = np.maximum.reduce(fs[2]) if fs[2] else np.zeros_like(p1)
+            agg = np.maximum.reduce([np.minimum(fl[:,None], self.out_l[None,:]), np.minimum(fm[:,None], self.out_m[None,:]), np.minimum(fh[:,None], self.out_h[None,:])])
+            den = np.sum(agg, axis=1); fb = self.weights[0]*p1 + self.weights[1]*p2 + self.weights[2]*p3
+            fr = np.clip(np.where(den > 1e-7, np.sum(agg*self.y_universe, axis=1)/(den+1e-9), fb), 0, 1)
+            fo = np.clip((fr - self.c_min)/(self.c_max - self.c_min + 1e-9), 0, 1)
+            lg = self.softmax_temp * np.stack([1.0 - fo, fo], axis=1); lg -= np.max(lg, axis=1, keepdims=True); ex = np.exp(lg)
+            return (ex / np.sum(ex, axis=1, keepdims=True))[:, 1]
+        def explain_sample(self, pr, pd, pc, top_k=3):
+            m1, m2, m3 = self._fuzzify([pr])[:,0], self._fuzzify([pd])[:,0], self._fuzzify([pc])[:,0]
+            cn = ("LOW (Normal)", "MED (Borderline)", "HIGH (Osteoporosis)")
+            fired = [(float(min(m1[a], m2[b], m3[c])), f"R{i}: Res={self.TERMS[a]} & Den={self.TERMS[b]} & Cnx={self.TERMS[c]} -> {cn[co]}") for i, (a,b,c,co) in enumerate(self.rule_meta, 1) if min(m1[a], m2[b], m3[c]) > 0]
+            fired.sort(key=lambda x: -x[0])
+            return {"p_fuzzy": float(self.predict_proba(pr, pd, pc)[0]), "agreement_std": float(np.std([pr, pd, pc])), "top_rules": fired[:top_k], "weights": self.weights}
 
-    def __call__(self, img):
-        arr = np.asarray(img)
-        lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB)
-        l_chan, a_chan, b_chan = cv2.split(lab)
-        l_enhanced = cv2.createCLAHE(clipLimit=self.clip_limit, tileGridSize=self.tile_grid_size).apply(l_chan)
-        l_blended = cv2.addWeighted(l_enhanced, self.blend_alpha, l_chan, 1.0 - self.blend_alpha, 0)
-        return Image.fromarray(cv2.cvtColor(cv2.merge((l_blended, a_chan, b_chan)), cv2.COLOR_LAB2RGB))
-
-# 1. Image Preprocessing (matches training ROI + CLAHE pipeline)
-roi_op = KneeJointROIExtractor(min_keep_w=0.55, min_keep_h=0.60)
-clahe_op = RadiographicCLAHE(clip_limit=1.0, tile_grid_size=(8, 8), blend_alpha=0.20)
-eval_transform = transforms.Compose([
-    roi_op,
-    transforms.Resize((224, 224)),
-    clahe_op,
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-])
-
-class StandaloneGradCAM:
-    def __init__(self, model, target_layer):
-        self.model = model
-        self.activations = None
-        self.gradients = None
-        self._fh = target_layer.register_forward_hook(self._hook)
-
-    def _hook(self, module, inp, out):
-        self.activations = out.detach()
-        out.register_hook(lambda g: setattr(self, "gradients", g.detach()))
-        return out.clone()
-
-    def generate(self, x, class_idx=1):
-        self.model.eval()
-        self.model.zero_grad(set_to_none=True)
+if "GradCAMPlusPlus" not in globals():
+    class GradCAMPlusPlus:
+        def __init__(self, model, target_layer):
+            self.model, self.activations, self.gradients = model, None, None
+            self._fh = target_layer.register_forward_hook(self._hook)
+        def _hook(self, m, i, out):
+            self.activations = out.detach()
+            if out.requires_grad:
+                out.register_hook(lambda g: setattr(self, "gradients", g.detach()))
+            return out.clone()
+        def generate(self, x, class_idx=1):
+            self.model.eval(); self.model.zero_grad(set_to_none=True)
+            with torch.enable_grad():
+                inp = x.detach().clone().requires_grad_(True); lg = self.model(inp); p = float(torch.softmax(lg, dim=1)[0, class_idx].item()); lg[0, class_idx].backward()
+            A, G = self.activations, self.gradients
+            if A is None or G is None:
+                return np.zeros(x.shape[2:], dtype=np.float32), p
+            g2, g3 = G*G, G*G*G
+            den = 2.0*g2 + (A*g3).sum(dim=(2,3), keepdim=True) + 1e-8
+            w = ((g2 / torch.where(den != 0, den, torch.ones_like(den))) * torch.relu(G)).sum(dim=(2,3), keepdim=True)
+            cam = torch.nn.functional.interpolate(torch.relu((w*A).sum(dim=1, keepdim=True)), size=x.shape[2:], mode="bilinear", align_corners=False)[0,0].cpu().numpy()
+            return (cam - cam.min())/(cam.max() - cam.min() + 1e-8), p
+        def close(self): self._fh.remove()
+    def compute_smoothgrad(model, x, class_idx=1, n_samples=10, sigma=0.10):
+        model.eval(); tg = torch.zeros_like(x)
         with torch.enable_grad():
-            inp = x.detach().clone().requires_grad_(True)
-            logits = self.model(inp)
-            prob = float(torch.softmax(logits, dim=1)[0, class_idx].item())
-            logits[0, class_idx].backward()
-        weights = self.gradients.mean(dim=(2, 3), keepdim=True)
-        cam = torch.relu((weights * self.activations).sum(dim=1, keepdim=True))
-        cam = torch.nn.functional.interpolate(cam, size=x.shape[2:], mode="bilinear", align_corners=False)
-        cam_np = cam[0, 0].cpu().numpy()
-        return (cam_np - cam_np.min()) / (cam_np.max() - cam_np.min() + 1e-8), prob
+            for _ in range(n_samples):
+                n_x = (x.detach() + torch.randn_like(x)*sigma).requires_grad_(True); lg = model(n_x); model.zero_grad(set_to_none=True); lg[0, class_idx].backward(); tg += n_x.grad.detach().abs()
+        s = tg.mean(dim=1)[0].cpu().numpy(); return cv2.GaussianBlur(np.clip(s/(np.percentile(s, 99.0)+1e-8), 0, 1).astype(np.float32), (5,5), 0)
+    def overlay_heatmap(rgb, cam, alpha=0.42, cmap=cv2.COLORMAP_JET):
+        hm = cv2.cvtColor(cv2.applyColorMap(np.uint8(255*np.clip(cam, 0, 1)), cmap), cv2.COLOR_BGR2RGB); return np.uint8((1.0-alpha)*rgb + alpha*hm)
+    def compute_anatomical_focus(cam):
+        h, w = cam.shape; return float(np.sum(cam[int(0.18*h):int(0.82*h), int(0.18*w):int(0.82*w)]) / (np.sum(cam) + 1e-8))
+    def mask_top_region(x, cam, top_frac=0.20):
+        return x * (1.0 - torch.from_numpy((cam >= np.quantile(cam, 1.0 - top_frac)).astype(np.float32)).to(x.device)[None, None, :, :])
 
-    def close(self):
-        self._fh.remove()
-
-def _overlay_cam(rgb_uint8, cam_np, alpha=0.40):
-    hm = cv2.cvtColor(cv2.applyColorMap(np.uint8(255 * cam_np), cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
-    return np.uint8((1.0 - alpha) * rgb_uint8 + alpha * hm)
-
-# 2. Re-create Model Architectures if not in memory
-def _build_res():
-    m = models.resnet101(weights=None)
-    m.fc = nn.Sequential(
-        nn.Dropout(0.3), nn.Linear(m.fc.in_features, 256), nn.ReLU(),
-        nn.BatchNorm1d(256), nn.Dropout(0.15), nn.Linear(256, 2)
-    )
-    return m
-
-def _build_dense():
-    m = models.densenet201(weights=None)
-    m.classifier = nn.Sequential(
-        nn.Dropout(0.3), nn.Linear(m.classifier.in_features, 256), nn.ReLU(),
-        nn.BatchNorm1d(256), nn.Dropout(0.15), nn.Linear(256, 2)
-    )
-    return m
-
-# Auto-locate model checkpoints (local, /kaggle/input, or Google Drive)
-if 'resnet_model' not in globals() or 'densenet_model' not in globals():
-    res_candidates = ["./checkpoints/best_resnet101.pth", "/content/drive/MyDrive/Osteoporosis_Models/best_resnet101.pth"]
-    den_candidates = ["./checkpoints/best_densenet201.pth", "/content/drive/MyDrive/Osteoporosis_Models/best_densenet201.pth"]
-    if IS_KAGGLE:
-        res_candidates.extend(sorted(glob.glob("/kaggle/input/**/best_resnet101.pth", recursive=True)))
-        den_candidates.extend(sorted(glob.glob("/kaggle/input/**/best_densenet201.pth", recursive=True)))
-
-    res_ckpt = next((p for p in res_candidates if os.path.exists(p)), None)
-    den_ckpt = next((p for p in den_candidates if os.path.exists(p)), None)
-
-    if (res_ckpt is None or den_ckpt is None) and IS_COLAB:
-        try:
-            from google.colab import drive
-            drive.mount('/content/drive')
-            res_ckpt = next((p for p in res_candidates if os.path.exists(p)), None)
-            den_ckpt = next((p for p in den_candidates if os.path.exists(p)), None)
-        except Exception:
-            pass
-
-    if res_ckpt and den_ckpt:
-        print(f"Loading weights from:\\n  ResNet: {res_ckpt}\\n  DenseNet: {den_ckpt}")
-        resnet_model = _build_res().to(device)
-        densenet_model = _build_dense().to(device)
-        resnet_model.load_state_dict(torch.load(res_ckpt, map_location=device))
-        densenet_model.load_state_dict(torch.load(den_ckpt, map_location=device))
-        resnet_model.eval()
-        densenet_model.eval()
-    else:
-        raise FileNotFoundError(
-            "❌ Model weights not found in './checkpoints/', '/kaggle/input/', or Google Drive!\\n"
-            "Please run Sections 6–7 once so weights are created."
-        )
-
-# 3. PSO-Tuned Fuzzy Fusion -> Softmax Classifier
-class StandaloneFuzzy:
-    def __init__(self, low_bounds=(0.15, 0.40), med_bounds=(0.25, 0.50, 0.75), high_bounds=(0.60, 0.85), softmax_temp=4.0):
-        self.l_a, self.l_b = low_bounds
-        self.m_a, self.m_b, self.m_c = med_bounds
-        self.h_a, self.h_b = high_bounds
-        self.softmax_temp = float(softmax_temp)
-        self.y = np.linspace(0.0, 1.0, 101)
-        self.out_l = np.clip((self.l_b - self.y) / (self.l_b - self.l_a + 1e-9), 0.0, 1.0)
-        self.out_l[self.y <= self.l_a] = 1.0; self.out_l[self.y >= self.l_b] = 0.0
-        self.out_m = np.clip(np.maximum(0.0, np.minimum((self.y - self.m_a) / (self.m_b - self.m_a + 1e-9), (self.m_c - self.y) / (self.m_c - self.m_b + 1e-9))), 0.0, 1.0)
-        self.out_h = np.clip((self.y - self.h_a) / (self.h_b - self.h_a + 1e-9), 0.0, 1.0)
-        self.out_h[self.y >= self.h_b] = 1.0; self.out_h[self.y <= self.h_a] = 0.0
-        self.c_min = float(np.sum(self.out_l * self.y) / (np.sum(self.out_l) + 1e-9))
-        self.c_max = float(np.sum(self.out_h * self.y) / (np.sum(self.out_h) + 1e-9))
-
-    def _mamdani(self, p1, p2):
-        l1, m1, h1 = self._fuzz(p1)
-        l2, m2, h2 = self._fuzz(p2)
-        w = [min(l1,l2), min(l1,m2), min(l1,h2), min(m1,l2), min(m1,m2), min(m1,h2), min(h1,l2), min(h1,m2), min(h1,h2)]
-        agg = np.maximum.reduce([
-            np.minimum(max(w[0],w[1],w[3]), self.out_l),
-            np.minimum(max(w[2],w[4],w[6]), self.out_m),
-            np.minimum(max(w[5],w[7],w[8]), self.out_h)
-        ])
-        den = np.sum(agg)
-        return float(np.sum(agg * self.y) / (den + 1e-9)) if den > 1e-7 else float(0.5*(p1+p2))
-
-    def predict(self, p1, p2):
-        f_raw = self._mamdani(p1, p2)
-        f_ost = float(np.clip((f_raw - self.c_min) / (self.c_max - self.c_min + 1e-9), 0.0, 1.0))
-        f_norm = 1.0 - f_ost
-        logits = self.softmax_temp * np.array([f_norm, f_ost], dtype=np.float64)
-        exp_l = np.exp(logits - np.max(logits))
-        return float((exp_l / np.sum(exp_l))[1])
-
-    def _fuzz(self, x):
-        l = max(0.0, min(1.0, (self.l_b - x) / (self.l_b - self.l_a + 1e-9))) if x > self.l_a else 1.0
-        if x >= self.l_b: l = 0.0
-        m = max(0.0, min((x - self.m_a) / (self.m_b - self.m_a + 1e-9), (self.m_c - x) / (self.m_c - self.m_b + 1e-9)))
-        h = max(0.0, min(1.0, (x - self.h_a) / (self.h_b - self.h_a + 1e-9))) if x < self.h_b else 1.0
-        if x <= self.h_a: h = 0.0
-        return l, m, h
-
-cfg_candidates = ["./pso_fuzzy_config.json", "/content/drive/MyDrive/Osteoporosis_Models/pso_fuzzy_config.json"]
+# Load PSO-tuned fuzzy config
+cfg_cands = ["./pso_fuzzy_config.json", "/content/drive/MyDrive/Osteoporosis_Models/pso_fuzzy_config.json"]
 if IS_KAGGLE:
-    cfg_candidates.extend(sorted(glob.glob("/kaggle/input/**/pso_fuzzy_config.json", recursive=True)))
-pso_cfg_path = next((p for p in cfg_candidates if os.path.exists(p)), None)
-if pso_cfg_path:
-    with open(pso_cfg_path, "r") as f:
-        _cfg = json.load(f)
-    fuzzy_engine = StandaloneFuzzy(_cfg["low_bounds"], _cfg["med_bounds"], _cfg["high_bounds"], _cfg.get("softmax_temp", 4.0))
+    cfg_cands.extend(sorted(glob.glob("/kaggle/input/**/pso_fuzzy_config.json", recursive=True)))
+pso_cfg_path = next((p for p in cfg_cands if os.path.exists(p)), None)
+if "pso_fuzzy_engine" in globals() and "pso_tau" in globals():
+    active_fuzzy, best_tau = pso_fuzzy_engine, pso_tau
+elif pso_cfg_path:
+    _cfg = json.load(open(pso_cfg_path, "r"))
+    active_fuzzy = FuzzyFusionEngine(_cfg["low_bounds"], _cfg["med_bounds"], _cfg["high_bounds"], _cfg.get("softmax_temp", 4.0), weights=_cfg.get("weights", (1/3, 1/3, 1/3)))
     best_tau = float(_cfg["tau"])
-    print(f"Loaded PSO-tuned fuzzy->softmax config from {pso_cfg_path} (gamma={fuzzy_engine.softmax_temp:.2f}, tau={best_tau:.2f})")
+    print(f"Loaded PSO-tuned config from {pso_cfg_path} (tau={best_tau:.2f})")
 else:
-    fuzzy_engine = StandaloneFuzzy()
-    best_tau = 0.50
+    raise RuntimeError("Missing PSO fuzzy config. Run Section 8 first or ensure pso_fuzzy_config.json is available.")
 
-# 4. Image Loader (Custom Paths -> Working Dir -> Colab Upload -> Unseen Test Preview)
+try:
+    from IPython import get_ipython as _s13_get_ipython
+    if _s13_get_ipython() is not None:
+        _s13_get_ipython().run_line_magic("matplotlib", "inline")
+except Exception:
+    pass
+
+def run_diagnosis_panel(image_items, display_inline: bool = True):
+    w_r, w_d, w_c = active_fuzzy.weights
+    rendered = []
+    for idx_im, (filename, img) in enumerate(image_items, 1):
+        proc_pil = preprocess_roi(img.convert("RGB"))
+        rgb = np.asarray(proc_pil)
+        tensor = transforms.Compose([
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        ])(proc_pil).unsqueeze(0).to(device)
+
+        gc_r = GradCAMPlusPlus(resnet_model, resnet_model.layer4[-1])
+        gc_d = GradCAMPlusPlus(densenet_model, densenet_model.features.norm5)
+        gc_c = GradCAMPlusPlus(convnext_model, convnext_model.features[-1])
+        try:
+            cam_r, p_res = gc_r.generate(tensor, class_idx=1)
+            cam_d, p_den = gc_d.generate(tensor, class_idx=1)
+            cam_c, p_cnx = gc_c.generate(tensor, class_idx=1)
+        finally:
+            gc_r.close(); gc_d.close(); gc_c.close()
+
+        sg = compute_smoothgrad(densenet_model, tensor, class_idx=1)
+
+        cons = w_r * cam_r + w_d * cam_d + w_c * cam_c
+        cons = (cons - cons.min()) / (cons.max() - cons.min() + 1e-8)
+        focus_pct = compute_anatomical_focus(cons) * 100.0
+
+        x_masked = mask_top_region(tensor, cons, top_frac=0.20)
+        with torch.no_grad():
+            pr_m = float(torch.softmax(resnet_model(x_masked), dim=1)[0, 1].item())
+            pd_m = float(torch.softmax(densenet_model(x_masked), dim=1)[0, 1].item())
+            pc_m = float(torch.softmax(convnext_model(x_masked), dim=1)[0, 1].item())
+        p_fuz = float(active_fuzzy.predict_proba(p_res, p_den, p_cnx)[0])
+        del_drop = p_fuz - float(active_fuzzy.predict_proba(pr_m, pd_m, pc_m)[0])
+        exp = active_fuzzy.explain_sample(p_res, p_den, p_cnx, top_k=2)
+
+        diagnosis = "OSTEOPOROSIS" if p_fuz >= best_tau else "NORMAL"
+        diag_color = "#c0392b" if diagnosis == "OSTEOPOROSIS" else "#27ae60"
+
+        fig, (ax1, ax2, ax3, ax4, ax5, ax6) = plt.subplots(1, 6, figsize=(26, 4.3))
+        ax1.imshow(rgb); ax1.set_title(f"Aspect-ROI + CLAHE\\n{filename}", fontsize=9.0, fontweight="bold"); ax1.axis("off")
+        ax2.imshow(overlay_heatmap(rgb, cam_r)); ax2.set_title(f"ResNet-101 Grad-CAM++\\nP(Osteo)={p_res*100:.1f}%", fontsize=9.0); ax2.axis("off")
+        ax3.imshow(overlay_heatmap(rgb, cam_d)); ax3.set_title(f"DenseNet-201 Grad-CAM++\\nP(Osteo)={p_den*100:.1f}%", fontsize=9.0); ax3.axis("off")
+        ax4.imshow(overlay_heatmap(rgb, cam_c)); ax4.set_title(f"ConvNeXt-S Grad-CAM++\\nP(Osteo)={p_cnx*100:.1f}%", fontsize=9.0); ax4.axis("off")
+        ax5.imshow(overlay_heatmap(rgb, 0.65*cons + 0.35*sg, cmap=cv2.COLORMAP_INFERNO))
+        ax5.set_title(f"Consensus + SmoothGrad\\nFocus={focus_pct:.0f}% | Del={del_drop:+.2f}", fontsize=9.0, fontweight="bold"); ax5.axis("off")
+
+        names = ["ResNet-101", "DenseNet-201", "ConvNeXt-S", "PSO-Fuzzy"]
+        scores = [p_res, p_den, p_cnx, p_fuz]
+        bars = ax6.barh(names, scores, color=["#2980b9", "#8e44ad", "#16a085", diag_color], height=0.52)
+        ax6.axvline(best_tau, color="black", linestyle="--", label=f"tau={best_tau:.2f}")
+        ax6.set_xlim(0, 1.0); ax6.set_xlabel("P(Osteoporosis)"); ax6.legend(loc="lower right", fontsize=8)
+        ax6.set_title(f"{diagnosis} ({p_fuz*100:.1f}%)", fontweight="bold", color=diag_color)
+        for bar in bars:
+            w = bar.get_width()
+            ax6.text(min(w + 0.02, 0.90), bar.get_y() + bar.get_height()/2, f"{w*100:.1f}%", va="center", fontsize=8.5, fontweight="bold")
+
+        plt.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=160, bbox_inches="tight")
+        fig.savefig("./custom_xai_result.png", dpi=200, bbox_inches="tight")
+        png_bytes = buf.getvalue()
+        if display_inline:
+            plt.show()
+        plt.close(fig)
+
+        report_lines = [
+            "=" * 72,
+            f"IMAGE: {filename} | DIAGNOSIS: >> {diagnosis} << ({p_fuz*100:.2f}% vs tau={best_tau:.2f})",
+            f"XAI Focus in Anatomical Joint Core: {focus_pct:.1f}% | Top-20% Occlusion Drop: {del_drop:+.3f} | Model Spread Std: {exp['agreement_std']:.3f}",
+            *[f"  -> {r_t} (strength={s_v:.2f})" for s_v, r_t in exp["top_rules"]],
+            "=" * 72,
+        ]
+        summary_txt = "\\n".join(report_lines)
+        if display_inline:
+            print(summary_txt)
+        rendered.append((png_bytes, summary_txt))
+    return rendered
+
+def _find_custom_kaggle_uploads(max_files: int = 12):
+    found = []
+    if not (IS_KAGGLE and os.path.exists("/kaggle/input")):
+        return found
+    skip_tokens = ("knee-osteoporosis", "osteoporosis-database", "os collected data", "os-collected-data")
+    img_exts = (".png", ".jpg", ".jpeg", ".bmp")
+    for root, dirs, files in os.walk("/kaggle/input", followlinks=True):
+        low_root = root.lower()
+        low_dirs = {d.lower() for d in dirs}
+        if any(t in low_root for t in skip_tokens) or ({"normal", "osteoporosis"} <= low_dirs):
+            dirs[:] = []
+            continue
+        for f in sorted(files):
+            low_f = f.lower()
+            if low_f.endswith(img_exts) and not any(x in low_f for x in ("figure", "gradcam", "custom_xai")):
+                found.append((f, Image.open(os.path.join(root, f)).convert("RGB")))
+                if len(found) >= max_files:
+                    return found
+    return found
+
 images_to_run = []
 for cp in CUSTOM_IMAGE_PATHS:
     if os.path.exists(cp):
         images_to_run.append((os.path.basename(cp), Image.open(cp).convert("RGB")))
 
 if not images_to_run:
-    panel_files = sorted(glob.glob("*.jpeg") + glob.glob("*.jpg") + glob.glob("*.png"))
-    for pf in panel_files:
-        if "figure" not in pf.lower() and "gradcam" not in pf.lower():
+    for pf in sorted(glob.glob("*.jpeg") + glob.glob("*.jpg") + glob.glob("*.png")):
+        if not any(x in pf.lower() for x in ("figure", "gradcam", "custom_xai")):
             images_to_run.append((pf, Image.open(pf).convert("RGB")))
+
+if not images_to_run:
+    images_to_run.extend(_find_custom_kaggle_uploads())
 
 if not images_to_run and IS_COLAB:
     try:
         from google.colab import files
-        print("\\n📸 Click 'Choose Files' to upload a new Knee X-Ray:")
         uploaded = files.upload()
         for fname in uploaded.keys():
             images_to_run.append((fname, Image.open(io.BytesIO(uploaded[fname])).convert("RGB")))
     except Exception:
         pass
 
-if not images_to_run and "splits" in globals() and splits.get("test"):
-    print("No custom images provided; previewing 2 unseen samples from holdout test split (1 Normal, 1 Osteoporosis):")
-    demo_n = next((s for s in splits["test"] if s[1] == 0), None)
-    demo_o = next((s for s in splits["test"] if s[1] == 1), None)
-    for sample in [s for s in (demo_n, demo_o) if s is not None]:
-        images_to_run.append((f"{sample[2]}__{os.path.basename(sample[0])}", Image.open(sample[0]).convert("RGB")))
-
-if not images_to_run:
-    print("⚠️ No images found. Set CUSTOM_IMAGE_PATHS = ['/kaggle/input/.../img.jpg'] or upload an image to /kaggle/working/.")
+if images_to_run:
+    run_diagnosis_panel(images_to_run, display_inline=True)
 else:
-    gcam_res = StandaloneGradCAM(resnet_model, resnet_model.layer4[-1])
-    gcam_den = StandaloneGradCAM(densenet_model, densenet_model.features.norm5)
+    print("Ready for custom inference: upload image(s) below or set CUSTOM_IMAGE_PATHS.")
+
+if not IS_COLAB and os.environ.get("KAGGLE_KERNEL_RUN_TYPE", "Interactive") != "Batch":
     try:
-        for filename, img in images_to_run:
-            tensor = eval_transform(img).unsqueeze(0).to(device)
-            cam_res, p_res = gcam_res.generate(tensor, class_idx=1)
-            cam_den, p_den = gcam_den.generate(tensor, class_idx=1)
-            clahe_rgb = np.asarray(clahe_op(roi_op(img).resize((224, 224))))
+        import html as _html
+        import traceback as _tb
+        import ipywidgets as widgets
+        from IPython.display import display
 
-            p_fuz = fuzzy_engine.predict(p_res, p_den)
-            diagnosis = "OSTEOPOROSIS" if p_fuz >= best_tau else "NORMAL"
-            diag_color = "#c0392b" if diagnosis == "OSTEOPOROSIS" else "#27ae60"
+        uploader = widgets.FileUpload(accept="image/*", multiple=False, description="Upload X-Ray")
+        run_btn = widgets.Button(description="Run XAI Diagnosis", button_style="primary")
+        status_html = widgets.HTML(value="<i>Select an X-Ray image above to render Grad-CAM++, SmoothGrad, and Fuzzy Rules.</i>")
+        results_box = widgets.VBox([])
 
-            fig, (ax1, ax2, ax3, ax4) = plt.subplots(1, 4, figsize=(20, 4.5))
-            ax1.imshow(clahe_rgb)
-            ax1.set_title(f"ROI + CLAHE Input\\n{filename}", fontsize=10, fontweight="bold")
-            ax1.axis("off")
+        def _extract_uploaded(val):
+            items = []
+            if not val:
+                return items
+            if isinstance(val, dict):
+                for k, v in val.items():
+                    raw = v["content"] if isinstance(v, dict) else getattr(v, "content", None)
+                    if raw is not None:
+                        items.append((k, Image.open(io.BytesIO(bytes(raw))).convert("RGB")))
+            else:
+                for i, v in enumerate(val):
+                    name = v["name"] if isinstance(v, dict) else getattr(v, "name", f"upload_{i}.png")
+                    raw = v["content"] if isinstance(v, dict) else getattr(v, "content", None)
+                    if raw is not None:
+                        items.append((name, Image.open(io.BytesIO(bytes(raw))).convert("RGB")))
+            return items
 
-            ax2.imshow(_overlay_cam(clahe_rgb, cam_res))
-            ax2.set_title(f"ResNet-101 Grad-CAM\\nP(Osteo)={p_res*100:.1f}%", fontsize=10, fontweight="bold")
-            ax2.axis("off")
+        def _process_widget_upload(val):
+            try:
+                items = _extract_uploaded(val)
+                if not items:
+                    return
+                status_html.value = "<b>Running ResNet + DenseNet + ConvNeXt Grad-CAM++, SmoothGrad & PSO-Fuzzy XAI...</b>"
+                panels = run_diagnosis_panel(items, display_inline=False)
+                children = []
+                for png_bytes, summary_txt in panels:
+                    children.append(widgets.Image(value=png_bytes, format="png", layout=widgets.Layout(width="100%")))
+                    children.append(widgets.HTML(value=f"<pre style='font-size:12px;background:#f8f9fa;color:#111;padding:10px;border-radius:6px;overflow-x:auto;'>{_html.escape(summary_txt)}</pre>"))
+                results_box.children = tuple(children)
+                status_html.value = f"<b style='color:#27ae60;'>XAI complete for: {_html.escape(', '.join(n for n, _ in items))} (also saved ./custom_xai_result.png)</b>"
+            except Exception:
+                status_html.value = f"<pre style='color:#c0392b;background:#fdf2f2;padding:10px;border-radius:6px;'>{_html.escape(_tb.format_exc())}</pre>"
 
-            ax3.imshow(_overlay_cam(clahe_rgb, cam_den))
-            ax3.set_title(f"DenseNet-201 Grad-CAM\\nP(Osteo)={p_den*100:.1f}%", fontsize=10, fontweight="bold")
-            ax3.axis("off")
-
-            models_names = ["ResNet-101", "DenseNet-201", "PSO-Fuzzy"]
-            scores = [p_res, p_den, p_fuz]
-            bars = ax4.barh(models_names, scores, color=["#2980b9", "#8e44ad", diag_color], height=0.5)
-            ax4.axvline(best_tau, color="black", linestyle="--", label=f"Threshold (tau={best_tau:.2f})")
-            ax4.set_xlim(0, 1.0)
-            ax4.set_xlabel("Osteoporosis Probability")
-            ax4.set_title(f"Diagnosis: {diagnosis} ({p_fuz*100:.1f}%)", fontweight="bold", color=diag_color)
-            ax4.legend(loc="lower right", fontsize=8.5)
-
-            for bar in bars:
-                w = bar.get_width()
-                ax4.text(w + 0.02, bar.get_y() + bar.get_height()/2, f"{w*100:.1f}%", va="center", fontweight="bold")
-
-            plt.tight_layout()
-            plt.show()
-
-            print("=" * 55)
-            print(f"IMAGE:                  {filename}")
-            print(f"FINAL CLINICAL OPINION: >> {diagnosis} <<")
-            print(f"FUZZY CONFIDENCE:       {p_fuz*100:.2f}%")
-            print("=" * 55)
-    finally:
-        gcam_res.close()
-        gcam_den.close()
+        uploader.observe(lambda ch: _process_widget_upload(ch.get("new", uploader.value)), names="value")
+        run_btn.on_click(lambda _: _process_widget_upload(uploader.value))
+        print("\\nInteractive X-Ray XAI Uploader:")
+        display(widgets.VBox([widgets.HBox([uploader, run_btn]), status_html, results_box]))
+    except Exception as _w_err:
+        print(f"Widget note: {_w_err}")
 """)
 
     out_path = "Osteoporosis_Fuzzy_Fusion_Colab.ipynb"
@@ -1516,7 +1873,7 @@ else:
         json.dump(nb, f, indent=2)
     print(f"Successfully generated {out_path}")
 
-    # Generate ResNet-152 + DenseNet-201 variant with identical pipeline
+    # Generate ResNet-152 + DenseNet-201 + ConvNeXt-Small variant with identical pipeline
     import copy
     nb_152 = copy.deepcopy(nb)
     nb_152["metadata"]["colab"]["name"] = "Osteoporosis_ResNet152_DenseNet201_Fuzzy_Fusion_Colab.ipynb"
@@ -1526,8 +1883,11 @@ else:
         ("resnet101", "resnet152"),
         ('train_backbone("densenet201"', 'train_backbone("densenet201_r152"'),
         ("best_densenet201.pth", "best_densenet201_r152.pth"),
+        ('train_backbone("convnext_small"', 'train_backbone("convnext_small_r152"'),
+        ("best_convnext_small.pth", "best_convnext_small_r152.pth"),
         ("pso_fuzzy_config.json", "pso_fuzzy_config_r152.json"),
         ("benchmark_results.json", "benchmark_results_r152.json"),
+        ("xai_faithfulness_report.json", "xai_faithfulness_report_r152.json"),
         ("publication_figures.png", "publication_figures_r152.png"),
         ("gradcam_explainability.png", "gradcam_explainability_r152.png"),
         ("Osteoporosis_Models", "Osteoporosis_Models_ResNet152"),
