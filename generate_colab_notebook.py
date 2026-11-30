@@ -48,7 +48,7 @@ def build_colab_notebook():
     # HEADER & MOTIVATION
     # -------------------------------------------------------------
     add_md("""# Hybrid ResNet101 + DenseNet201 Fuzzy Fusion for Knee Osteoporosis Detection
-### *Optimized for Google Colab Free Tier (Tesla T4 GPU)*
+### *Compatible with Kaggle GPU (T4 / P100) & Google Colab Free Tier*
 
 ---
 
@@ -56,15 +56,16 @@ def build_colab_notebook():
 This research notebook implements an end-to-end deep learning and fuzzy logic ensemble framework for automated binary classification of knee radiographs into **Normal** and **Osteoporosis** states:
 1. **Dual-Backbone Feature Extraction**: Pretrained **ResNet-101** (macro-cortical bone structure) and **DenseNet-201** (trabecular micro-texture).
 2. **Data Integrity Audit**: Cryptographic MD5 hash verification to detect intra-class duplicate files and cross-class contradictory label noise, eliminating optimistic reporting bias and test-set data leakage.
-3. **Fuzzy Inference System (FIS)**: A 9-rule Mamdani fuzzy system with Centroid Defuzzification that handles inter-model conflict and diagnostic uncertainty better than linear probability averaging.
-4. **Statistical Rigor**: Reports **Accuracy, Sensitivity (Recall), Specificity, Precision, F1-Score, ROC-AUC**, and **95% Bootstrap Confidence Intervals (1,000 iterations)**.
-5. **Colab Free Tier Zero-Crash Design**: Uses Automatic Mixed Precision (AMP), gradient clipping, dynamic VRAM purging, and sequential backbone training to operate reliably within Colab's 15 GB VRAM and 12 GB RAM constraints.""")
+3. **ROI + Density-Preserving CLAHE**: Border-clean knee ROI extraction paired with gentle luminance CLAHE (`20%` blend).
+4. **PSO → Fuzzy Fusion → Softmax**: Particle Swarm Optimization tunes the 9-rule Mamdani fuzzy system, Softmax temperature, and threshold on validation probabilities.
+5. **Statistical Rigor & Explainability**: Reports **Accuracy, Sensitivity, Specificity, Precision, F1-Score, ROC-AUC**, **95% Bootstrap CIs (1,000 iterations)**, and **Grad-CAM** bone heatmaps.""")
 
     # -------------------------------------------------------------
     # SECTION 1: HARDWARE & ENVIRONMENT
     # -------------------------------------------------------------
     add_md("""## 1. System Environment & GPU Verification
-Make sure GPU acceleration is enabled: **Runtime -> Change runtime type -> T4 GPU**.""")
+- **On Kaggle:** Right sidebar → **Settings → Accelerator → GPU T4 x2** (or **GPU P100**).
+- **On Google Colab:** **Runtime → Change runtime type → T4 GPU**.""")
 
     add_code("""import os
 import sys
@@ -93,29 +94,37 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.amp import autocast, GradScaler
 
+IS_KAGGLE = os.path.exists("/kaggle/input")
+IS_COLAB = ("google.colab" in sys.modules) or os.path.exists("/content/sample_data")
+ENV_NAME = "Kaggle" if IS_KAGGLE else ("Google Colab" if IS_COLAB else "Local")
+
 # Device setup
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Environment:   {ENV_NAME}")
 print(f"Active Device: {device}")
 if torch.cuda.is_available():
-    print(f"GPU Model: {torch.cuda.get_device_name(0)}")
-    print(f"Allocated VRAM: {torch.cuda.get_device_properties(0).total_memory / (1024**3):.2f} GB")
+    print(f"GPU Model:     {torch.cuda.get_device_name(0)}")
+    print(f"Allocated VRAM:{torch.cuda.get_device_properties(0).total_memory / (1024**3):.2f} GB")
     print("Automatic Mixed Precision (AMP): Supported & Enabled")
 else:
-    print("WARNING: GPU not detected. Please select 'T4 GPU' under Runtime -> Change runtime type.")
+    print("WARNING: GPU not detected! Enable GPU in Kaggle (Settings -> Accelerator -> GPU T4 x2 / P100) or Colab.")
 """)
 
     # -------------------------------------------------------------
     # SECTION 2: DATASET UPLOAD / MOUNT (AUTO-DETECTION)
     # -------------------------------------------------------------
     add_md("""## 2. Dataset Auto-Detection & Extraction
-Automatically finds and extracts your dataset `.zip` (e.g., `OS Collected Data.zip`) from either the **Colab local files pane** or **Google Drive (`My Drive`)**, and locates the `Normal` and `Osteoporosis` folders.""")
+Automatically locates your dataset (`Normal` and `Osteoporosis` folders) across:
+- **Kaggle Input (`/kaggle/input/...`)** — attach your dataset via **`+ Add Input`** in Kaggle's right panel.
+- **Local Working Directory (`./`)** or **Google Drive** (when running on Colab).""")
 
     add_code("""import glob
 import zipfile
 
 def locate_dataset_dir(root=".") -> str:
     for dirpath, dirnames, _ in os.walk(root):
-        if "/drive/" in dirpath.replace("\\\\", "/") and root == ".":
+        norm_p = dirpath.replace("\\\\", "/")
+        if "/drive/" in norm_p and root == ".":
             continue
         lower_dirs = [d.lower() for d in dirnames]
         if "normal" in lower_dirs and "osteoporosis" in lower_dirs:
@@ -124,14 +133,14 @@ def locate_dataset_dir(root=".") -> str:
 
 def extract_dataset_zips(zip_paths):
     for zf in zip_paths:
-        if "osteoporosis_experiment_artifacts" in os.path.basename(zf).lower():
+        if "experiment_artifacts" in os.path.basename(zf).lower():
             continue
         try:
             with zipfile.ZipFile(zf, 'r') as zip_ref:
                 names_lower = [n.lower() for n in zip_ref.namelist()]
                 has_classes = any("normal/" in n for n in names_lower) and any("osteoporosis/" in n for n in names_lower)
                 if has_classes or "os collected data" in os.path.basename(zf).lower():
-                    print(f"--> Detected dataset archive: {zf}. Unzipping to Colab local disk...")
+                    print(f"--> Detected dataset archive: {zf}. Unzipping to local working directory...")
                     zip_ref.extractall(".")
                     print("Extraction complete!")
                     return True
@@ -141,16 +150,24 @@ def extract_dataset_zips(zip_paths):
 
 DATA_DIR = locate_dataset_dir(".")
 
-# 1. Check local Colab directory for .zip files
+# 1. Check Kaggle /kaggle/input (already unzipped by Kaggle, or zip inside input)
+if DATA_DIR is None and IS_KAGGLE:
+    DATA_DIR = locate_dataset_dir("/kaggle/input")
+    if DATA_DIR is None:
+        kaggle_zips = sorted(glob.glob("/kaggle/input/**/*.zip", recursive=True))
+        if extract_dataset_zips(kaggle_zips):
+            DATA_DIR = locate_dataset_dir(".")
+
+# 2. Check local working directory for .zip files
 if DATA_DIR is None:
     local_zips = sorted(glob.glob("*.zip"))
     if local_zips:
         extract_dataset_zips(local_zips)
         DATA_DIR = locate_dataset_dir(".")
 
-# 2. If not in local Colab directory, mount Google Drive and check My Drive
-if DATA_DIR is None:
-    print("No dataset found in local Colab storage. Checking Google Drive...")
+# 3. If running on Google Colab, check Google Drive
+if DATA_DIR is None and IS_COLAB:
+    print("No dataset found locally. Checking Google Drive...")
     try:
         from google.colab import drive
         drive.mount('/content/drive')
@@ -165,8 +182,9 @@ if DATA_DIR is None:
 
 if DATA_DIR is None:
     raise FileNotFoundError(
-        "Could not locate 'Normal' and 'Osteoporosis' folders! "
-        "Please make sure 'OS Collected Data.zip' is in Google Drive (My Drive) or uploaded to the Colab files pane."
+        "Could not locate 'Normal' and 'Osteoporosis' folders!\\n"
+        "- On Kaggle: click '+ Add Input' (top right) and add your 'OS Collected Data' dataset.\\n"
+        "- On Colab: place 'OS Collected Data.zip' in Google Drive or upload it to the Files pane."
     )
 
 print(f"Dataset successfully located at: '{DATA_DIR}'")
@@ -199,8 +217,8 @@ def audit_and_prepare_manifests(
     os.makedirs(output_dir, exist_ok=True)
     random.seed(seed)
 
-    normal_dir = os.path.join(data_dir, "Normal")
-    osteo_dir = os.path.join(data_dir, "Osteoporosis")
+    normal_dir = next((os.path.join(data_dir, d) for d in os.listdir(data_dir) if d.lower() == "normal"), os.path.join(data_dir, "Normal"))
+    osteo_dir = next((os.path.join(data_dir, d) for d in os.listdir(data_dir) if d.lower() == "osteoporosis"), os.path.join(data_dir, "Osteoporosis"))
 
     if not os.path.exists(normal_dir) or not os.path.exists(osteo_dir):
         raise FileNotFoundError(f"Expected 'Normal' and 'Osteoporosis' subfolders inside: {data_dir}")
@@ -1020,68 +1038,63 @@ print("Saved Grad-CAM visualization to ./gradcam_explainability.png (300 DPI)")
 """)
 
     # -------------------------------------------------------------
-    # SECTION 11: DOWNLOAD ARTIFACTS
+    # SECTION 11: SAVE, PACKAGE & BACKUP EXPERIMENTAL ARTIFACTS
     # -------------------------------------------------------------
-    add_md("""## 11. Export & Download Experimental Artifacts
-Zips and downloads all model checkpoints, PSO fuzzy configuration, metrics JSON, and publication figures.""")
+    add_md("""## 11. Export & Persist Experimental Artifacts (Kaggle Output / Google Drive)
+Packages all checkpoints, PSO config, benchmark metrics, and 300 DPI figures into a single `.zip`:
+- **On Kaggle:** Saved directly in `/kaggle/working/` (persists automatically when you click **Save Version → Save & Run All**, plus provides a clickable download link).
+- **On Google Colab:** Automatically backs up to Google Drive and triggers a browser download.""")
 
-    add_code("""# Zip all experimental artifacts for instant download
-!zip -q -r osteoporosis_experiment_artifacts.zip checkpoints/ benchmark_results.json pso_fuzzy_config.json publication_figures.png gradcam_explainability.png
+    add_code("""import os
+import sys
 
-print("Artifacts successfully packaged!")
-try:
-    from google.colab import files
-    files.download("osteoporosis_experiment_artifacts.zip")
-    print("Download initiated.")
-except Exception as e:
-    print(f"File ready for download at: ./osteoporosis_experiment_artifacts.zip ({e})")
+zip_name = "osteoporosis_experiment_artifacts.zip"
+!zip -q -r "{zip_name}" checkpoints/ benchmark_results.json pso_fuzzy_config.json publication_figures.png gradcam_explainability.png
+print(f"Artifacts successfully packaged at ./{zip_name}")
+
+IS_KAGGLE = os.path.exists("/kaggle/input")
+IS_COLAB = ("google.colab" in sys.modules) or os.path.exists("/content/sample_data")
+
+if IS_KAGGLE:
+    print("=" * 70)
+    print("KAGGLE OUTPUT READY (/kaggle/working/):")
+    print("   - checkpoints/best_resnet101.pth & checkpoints/best_densenet201.pth")
+    print("   - pso_fuzzy_config.json & benchmark_results.json")
+    print("   - publication_figures.png & gradcam_explainability.png")
+    print(f"   - {zip_name}")
+    print("Tip: Click 'Save Version -> Save & Run All' to save outputs permanently.")
+    print("=" * 70)
+    try:
+        from IPython.display import FileLink, display
+        display(FileLink(zip_name))
+    except Exception:
+        pass
+elif IS_COLAB:
+    try:
+        from google.colab import drive, files
+        drive.mount('/content/drive')
+        DRIVE_MODEL_DIR = "/content/drive/MyDrive/Osteoporosis_Models"
+        !mkdir -p "{DRIVE_MODEL_DIR}"
+        !cp -r checkpoints/* "{DRIVE_MODEL_DIR}/"
+        !cp benchmark_results.json "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
+        !cp pso_fuzzy_config.json "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
+        !cp publication_figures.png "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
+        !cp gradcam_explainability.png "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
+        print(f"✅ Models permanently saved to Google Drive: {DRIVE_MODEL_DIR}")
+        files.download(zip_name)
+    except Exception as e:
+        print(f"Colab backup/download note: {e}")
 """)
 
     # -------------------------------------------------------------
-    # SECTION 11: DOWNLOAD & BACKUP TO GOOGLE DRIVE
-    # -------------------------------------------------------------
-    add_md("""## 11. Permanent Model Storage in Google Drive
-Google Colab temporary storage is wiped when restarted. We permanently save model checkpoints and PSO config to **Google Drive** so you never have to retrain.""")
-
-    add_code("""# 1. Mount Google Drive if not already mounted
-from google.colab import drive
-import os
-drive.mount('/content/drive')
-
-# 2. Save checkpoints permanently to Google Drive
-DRIVE_MODEL_DIR = "/content/drive/MyDrive/Osteoporosis_Models"
-!mkdir -p "{DRIVE_MODEL_DIR}"
-!cp -r checkpoints/* "{DRIVE_MODEL_DIR}/"
-!cp benchmark_results.json "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
-!cp pso_fuzzy_config.json "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
-!cp publication_figures.png "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
-!cp gradcam_explainability.png "{DRIVE_MODEL_DIR}/" 2>/dev/null || true
-
-print("=" * 65)
-print(f"✅ Models permanently saved to Google Drive: {DRIVE_MODEL_DIR}")
-print("   - best_resnet101.pth")
-print("   - best_densenet201.pth")
-print("   - pso_fuzzy_config.json, benchmark_results.json")
-print("   - publication_figures.png & gradcam_explainability.png")
-print("=" * 65)
-
-# Also zip for local computer download
-!zip -q -r osteoporosis_experiment_artifacts.zip checkpoints/ benchmark_results.json pso_fuzzy_config.json publication_figures.png gradcam_explainability.png
-try:
-    from google.colab import files
-    files.download("osteoporosis_experiment_artifacts.zip")
-except Exception as e:
-    print(f"Local download ready: ./osteoporosis_experiment_artifacts.zip")
-""")
-
-    # -------------------------------------------------------------
-    # SECTION 12: FAST 2-SECOND LOADER (FOR FUTURE SESSIONS)
+    # SECTION 12: FAST LOADER (KAGGLE & COLAB)
     # -------------------------------------------------------------
     add_md("""## 12. Fast Loader for Future Sessions (Skip Training in 2 Seconds!)
-Whenever you open Colab in the future, run this single cell to load your permanently saved models from Google Drive without retraining!""")
+Reloads saved weights from `/kaggle/working/checkpoints`, `/kaggle/input/...` (if saved as a Kaggle Dataset), or Google Drive without retraining.""")
 
-    add_code("""from google.colab import drive
-import os
+    add_code("""import os
+import sys
+import glob
 import torch
 import torch.nn as nn
 from torchvision import transforms, models
@@ -1091,14 +1104,21 @@ import matplotlib.pyplot as plt
 try:
     import cv2
 except ImportError:
-    import sys, subprocess
+    import subprocess
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "opencv-python-headless"])
     import cv2
 
-# Mount Drive
-drive.mount('/content/drive')
+IS_KAGGLE = os.path.exists("/kaggle/input")
+IS_COLAB = ("google.colab" in sys.modules) or os.path.exists("/content/sample_data")
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 DRIVE_MODEL_DIR = "/content/drive/MyDrive/Osteoporosis_Models"
+
+if IS_COLAB and not os.path.exists("/content/drive/MyDrive"):
+    try:
+        from google.colab import drive
+        drive.mount('/content/drive')
+    except Exception:
+        pass
 
 class KneeJointROIExtractor:
     def __init__(self, min_keep_w=0.55, min_keep_h=0.60):
@@ -1160,32 +1180,39 @@ def build_eval_densenet():
     )
     return m
 
-# Load directly from Google Drive
+# Auto-locate checkpoints across ./checkpoints, /kaggle/input, or Google Drive
 resnet_model = build_eval_resnet().to(device)
 densenet_model = build_eval_densenet().to(device)
 
-res_ckpt = f"{DRIVE_MODEL_DIR}/best_resnet101.pth"
-den_ckpt = f"{DRIVE_MODEL_DIR}/best_densenet201.pth"
+res_candidates = ["./checkpoints/best_resnet101.pth", f"{DRIVE_MODEL_DIR}/best_resnet101.pth"]
+den_candidates = ["./checkpoints/best_densenet201.pth", f"{DRIVE_MODEL_DIR}/best_densenet201.pth"]
+if IS_KAGGLE:
+    res_candidates.extend(sorted(glob.glob("/kaggle/input/**/best_resnet101.pth", recursive=True)))
+    den_candidates.extend(sorted(glob.glob("/kaggle/input/**/best_densenet201.pth", recursive=True)))
 
-if os.path.exists(res_ckpt) and os.path.exists(den_ckpt):
+res_ckpt = next((p for p in res_candidates if os.path.exists(p)), None)
+den_ckpt = next((p for p in den_candidates if os.path.exists(p)), None)
+
+if res_ckpt and den_ckpt:
     resnet_model.load_state_dict(torch.load(res_ckpt, map_location=device))
     densenet_model.load_state_dict(torch.load(den_ckpt, map_location=device))
     resnet_model.eval()
     densenet_model.eval()
     print("=" * 65)
-    print("🎉 SUCCESS: Loaded trained models from Google Drive in 2 seconds!")
+    print("🎉 SUCCESS: Loaded trained models in 2 seconds!")
     print(f"   Loaded: {res_ckpt}")
     print(f"   Loaded: {den_ckpt}")
     print("=" * 65)
 else:
-    print(f"⚠️ Checkpoint files not found in {DRIVE_MODEL_DIR}. Please run Section 11 to save them first.")
+    print("⚠️ Checkpoint files not found in ./checkpoints, /kaggle/input, or Google Drive. Run Sections 6–11 first.")
 """)
 
     # -------------------------------------------------------------
     # SECTION 13: INTERACTIVE INFERENCE ON NEW IMAGES
     # -------------------------------------------------------------
-    add_md("""## 13. Test With Your Own New Images (Interactive Diagnostic Demo)
-Upload any new, unseen Knee X-ray radiograph to get an instant diagnosis and fuzzy confidence breakdown.""")
+    add_md("""## 13. Test With Your Own New Images (Kaggle & Colab Diagnostic Demo)
+- **On Kaggle:** Either set `CUSTOM_IMAGE_PATHS = ["/kaggle/input/.../xray.jpg"]` below, upload images to `/kaggle/working/`, or leave empty to automatically demo on unseen `splits["test"]` radiographs.
+- **On Colab:** Prompts a file upload button automatically.""")
 
     add_code("""import os
 import io
@@ -1201,12 +1228,16 @@ except ImportError:
     import subprocess
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "opencv-python-headless"])
     import cv2
-from google.colab import files
 import torch
 import torch.nn as nn
 from torchvision import transforms, models
 
+IS_KAGGLE = os.path.exists("/kaggle/input")
+IS_COLAB = ("google.colab" in sys.modules) or os.path.exists("/content/sample_data")
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# Optional for Kaggle/Local: paste any image path(s) here to test them directly
+CUSTOM_IMAGE_PATHS = []
 
 class KneeJointROIExtractor:
     def __init__(self, min_keep_w=0.55, min_keep_h=0.60):
@@ -1304,21 +1335,24 @@ def _build_dense():
     )
     return m
 
-# Auto-locate model checkpoints (local or Drive)
+# Auto-locate model checkpoints (local, /kaggle/input, or Google Drive)
 if 'resnet_model' not in globals() or 'densenet_model' not in globals():
     res_candidates = ["./checkpoints/best_resnet101.pth", "/content/drive/MyDrive/Osteoporosis_Models/best_resnet101.pth"]
     den_candidates = ["./checkpoints/best_densenet201.pth", "/content/drive/MyDrive/Osteoporosis_Models/best_densenet201.pth"]
+    if IS_KAGGLE:
+        res_candidates.extend(sorted(glob.glob("/kaggle/input/**/best_resnet101.pth", recursive=True)))
+        den_candidates.extend(sorted(glob.glob("/kaggle/input/**/best_densenet201.pth", recursive=True)))
 
     res_ckpt = next((p for p in res_candidates if os.path.exists(p)), None)
     den_ckpt = next((p for p in den_candidates if os.path.exists(p)), None)
 
-    if res_ckpt is None or den_ckpt is None:
+    if (res_ckpt is None or den_ckpt is None) and IS_COLAB:
         try:
             from google.colab import drive
             drive.mount('/content/drive')
             res_ckpt = next((p for p in res_candidates if os.path.exists(p)), None)
             den_ckpt = next((p for p in den_candidates if os.path.exists(p)), None)
-        except:
+        except Exception:
             pass
 
     if res_ckpt and den_ckpt:
@@ -1331,8 +1365,8 @@ if 'resnet_model' not in globals() or 'densenet_model' not in globals():
         densenet_model.eval()
     else:
         raise FileNotFoundError(
-            "❌ Model weights not found in './checkpoints/' or Google Drive!\\n"
-            "Please run the training cells above (Section 6 & 7) once so weights are created."
+            "❌ Model weights not found in './checkpoints/', '/kaggle/input/', or Google Drive!\\n"
+            "Please run Sections 6–7 once so weights are created."
         )
 
 # 3. PSO-Tuned Fuzzy Fusion -> Softmax Classifier
@@ -1379,7 +1413,10 @@ class StandaloneFuzzy:
         if x <= self.h_a: h = 0.0
         return l, m, h
 
-pso_cfg_path = next((p for p in ["./pso_fuzzy_config.json", "/content/drive/MyDrive/Osteoporosis_Models/pso_fuzzy_config.json"] if os.path.exists(p)), None)
+cfg_candidates = ["./pso_fuzzy_config.json", "/content/drive/MyDrive/Osteoporosis_Models/pso_fuzzy_config.json"]
+if IS_KAGGLE:
+    cfg_candidates.extend(sorted(glob.glob("/kaggle/input/**/pso_fuzzy_config.json", recursive=True)))
+pso_cfg_path = next((p for p in cfg_candidates if os.path.exists(p)), None)
 if pso_cfg_path:
     with open(pso_cfg_path, "r") as f:
         _cfg = json.load(f)
@@ -1390,23 +1427,37 @@ else:
     fuzzy_engine = StandaloneFuzzy()
     best_tau = 0.50
 
-# 4. Interactive File Chooser or Auto-Detector
-print("\\n📸 Click 'Choose Files' to upload a new Knee X-Ray:")
-uploaded = files.upload()
-
+# 4. Image Loader (Custom Paths -> Working Dir -> Colab Upload -> Unseen Test Preview)
 images_to_run = []
-if uploaded:
-    for fname in uploaded.keys():
-        images_to_run.append((fname, Image.open(io.BytesIO(uploaded[fname])).convert("RGB")))
-else:
-    # Check for image files in current folder
+for cp in CUSTOM_IMAGE_PATHS:
+    if os.path.exists(cp):
+        images_to_run.append((os.path.basename(cp), Image.open(cp).convert("RGB")))
+
+if not images_to_run:
     panel_files = sorted(glob.glob("*.jpeg") + glob.glob("*.jpg") + glob.glob("*.png"))
     for pf in panel_files:
         if "figure" not in pf.lower() and "gradcam" not in pf.lower():
             images_to_run.append((pf, Image.open(pf).convert("RGB")))
 
+if not images_to_run and IS_COLAB:
+    try:
+        from google.colab import files
+        print("\\n📸 Click 'Choose Files' to upload a new Knee X-Ray:")
+        uploaded = files.upload()
+        for fname in uploaded.keys():
+            images_to_run.append((fname, Image.open(io.BytesIO(uploaded[fname])).convert("RGB")))
+    except Exception:
+        pass
+
+if not images_to_run and "splits" in globals() and splits.get("test"):
+    print("No custom images provided; previewing 2 unseen samples from holdout test split (1 Normal, 1 Osteoporosis):")
+    demo_n = next((s for s in splits["test"] if s[1] == 0), None)
+    demo_o = next((s for s in splits["test"] if s[1] == 1), None)
+    for sample in [s for s in (demo_n, demo_o) if s is not None]:
+        images_to_run.append((f"{sample[2]}__{os.path.basename(sample[0])}", Image.open(sample[0]).convert("RGB")))
+
 if not images_to_run:
-    print("⚠️ No images selected or found in panel.")
+    print("⚠️ No images found. Set CUSTOM_IMAGE_PATHS = ['/kaggle/input/.../img.jpg'] or upload an image to /kaggle/working/.")
 else:
     gcam_res = StandaloneGradCAM(resnet_model, resnet_model.layer4[-1])
     gcam_den = StandaloneGradCAM(densenet_model, densenet_model.features.norm5)
@@ -1494,6 +1545,17 @@ else:
     with open(out_152, "w", encoding="utf-8") as f:
         json.dump(nb_152, f, indent=2)
     print(f"Successfully generated {out_152}")
+
+    # Generate Kaggle-named copies (identical Kaggle-ready code)
+    for src_nb, k_name in [
+        (nb, "Osteoporosis_ResNet101_DenseNet201_Kaggle.ipynb"),
+        (nb_152, "Osteoporosis_ResNet152_DenseNet201_Kaggle.ipynb"),
+    ]:
+        nb_k = copy.deepcopy(src_nb)
+        nb_k["metadata"]["colab"]["name"] = k_name
+        with open(k_name, "w", encoding="utf-8") as f:
+            json.dump(nb_k, f, indent=2)
+        print(f"Successfully generated {k_name}")
 
 if __name__ == "__main__":
     build_colab_notebook()
