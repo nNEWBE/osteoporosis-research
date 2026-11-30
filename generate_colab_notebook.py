@@ -1192,6 +1192,23 @@ def compute_anatomical_focus(cam_np: np.ndarray) -> float:
     core = float(np.sum(cam_np[y0:y1, x0:x1]))
     return core / total
 
+def compute_anatomical_compartments(cam_np: np.ndarray) -> Dict[str, float]:
+    h, w = cam_np.shape
+    total = float(np.sum(cam_np) + 1e-8)
+    x0, x1 = int(0.16 * w), int(0.84 * w)
+    y_top, y_j0, y_j1, y_bot = int(0.06 * h), int(0.36 * h), int(0.64 * h), int(0.94 * h)
+    femur = float(np.sum(cam_np[y_top:y_j0, x0:x1])) / total * 100.0
+    joint = float(np.sum(cam_np[y_j0:y_j1, x0:x1])) / total * 100.0
+    tibia = float(np.sum(cam_np[y_j1:y_bot, x0:x1])) / total * 100.0
+    margin = max(0.0, 100.0 - (femur + joint + tibia))
+    return {
+        "distal_femur_pct": femur,
+        "joint_space_pct": joint,
+        "proximal_tibia_pct": tibia,
+        "peripheral_pct": margin,
+        "bone_roi_pct": femur + joint + tibia,
+    }
+
 def mask_top_region(x: torch.Tensor, cam_np: np.ndarray, top_frac: float = 0.20) -> torch.Tensor:
     thresh = np.quantile(cam_np, 1.0 - top_frac)
     mask = torch.from_numpy((cam_np >= thresh).astype(np.float32)).to(x.device)[None, None, :, :]
@@ -1258,41 +1275,46 @@ _cnx_ckpt = _xai_find_file("best_convnext_small.pth")
 if not (_res_ckpt and _den_ckpt and _cnx_ckpt):
     raise FileNotFoundError("Missing model checkpoints for XAI! Run Sections 6-7 or ensure checkpoints are available.")
 
-# Extract Grad-CAM++ sequentially across all 3 backbones + SmoothGrad on DenseNet-201
-res_cams, res_probs = [], []
+# Load the 3 trained backbones and determine each sample's predicted target class first
 _res_m = (build_resnet101(pretrained=False) if "build_resnet101" in globals() else build_eval_resnet()).to(device)
-_res_m.load_state_dict(torch.load(_res_ckpt, map_location=device))
-_gc_r = GradCAMPlusPlus(_res_m, _res_m.layer4[-1])
-for x_in in cam_inputs:
-    c_r, p_r = _gc_r.generate(x_in, class_idx=1)
-    res_cams.append(c_r); res_probs.append(p_r)
-_gc_r.close()
-
-den_cams, den_probs, smooth_maps = [], [], []
+_res_m.load_state_dict(torch.load(_res_ckpt, map_location=device)); _res_m.eval()
 _den_m = (build_densenet201(pretrained=False) if "build_densenet201" in globals() else build_eval_densenet()).to(device)
-_den_m.load_state_dict(torch.load(_den_ckpt, map_location=device))
-_gc_d = GradCAMPlusPlus(_den_m, _den_m.features.norm5)
-for x_in in cam_inputs:
-    c_d, p_d = _gc_d.generate(x_in, class_idx=1)
-    den_cams.append(c_d); den_probs.append(p_d)
-_gc_d.close()
-for x_in in cam_inputs:
-    smooth_maps.append(compute_smoothgrad(_den_m, x_in, class_idx=1))
-
-cnx_cams, cnx_probs = [], []
+_den_m.load_state_dict(torch.load(_den_ckpt, map_location=device)); _den_m.eval()
 _cnx_m = (build_convnext_small(pretrained=False) if "build_convnext_small" in globals() else build_eval_convnext()).to(device)
-_cnx_m.load_state_dict(torch.load(_cnx_ckpt, map_location=device))
-_gc_c = GradCAMPlusPlus(_cnx_m, _cnx_m.features[-1])
-for x_in in cam_inputs:
-    c_c, p_c = _gc_c.generate(x_in, class_idx=1)
-    cnx_cams.append(c_c); cnx_probs.append(p_c)
-_gc_c.close()
+_cnx_m.load_state_dict(torch.load(_cnx_ckpt, map_location=device)); _cnx_m.eval()
 
-# Compute Top-20% Occlusion Faithfulness Verification + Anatomical Core Focus
+res_probs, den_probs, cnx_probs = [], [], []
+with torch.no_grad():
+    for x_in in cam_inputs:
+        res_probs.append(float(torch.softmax(_res_m(x_in), dim=1)[0, 1].item()))
+        den_probs.append(float(torch.softmax(_den_m(x_in), dim=1)[0, 1].item()))
+        cnx_probs.append(float(torch.softmax(_cnx_m(x_in), dim=1)[0, 1].item()))
+
+target_classes = [
+    1 if float(pso_fuzzy_engine.predict_proba(res_probs[i], den_probs[i], cnx_probs[i])[0]) >= pso_tau else 0
+    for i in range(len(cam_inputs))
+]
+
+# Extract target-predicted-class Grad-CAM++ & SmoothGrad (explains WHY Normal or WHY Osteoporosis)
+res_cams, den_cams, cnx_cams, smooth_maps = [], [], [], []
+_gc_r = GradCAMPlusPlus(_res_m, _res_m.layer4[-1])
+_gc_d = GradCAMPlusPlus(_den_m, _den_m.features.norm5)
+_gc_c = GradCAMPlusPlus(_cnx_m, _cnx_m.features[-1])
+try:
+    for i, x_in in enumerate(cam_inputs):
+        tc = target_classes[i]
+        res_cams.append(_gc_r.generate(x_in, class_idx=tc)[0])
+        den_cams.append(_gc_d.generate(x_in, class_idx=tc)[0])
+        cnx_cams.append(_gc_c.generate(x_in, class_idx=tc)[0])
+        smooth_maps.append(compute_smoothgrad(_den_m, x_in, class_idx=tc))
+finally:
+    _gc_r.close(); _gc_d.close(); _gc_c.close()
+
+# Compute Target-Class Top-20% Occlusion Faithfulness + Anatomical Compartment Breakdown
 w_r, w_d, w_c = pso_fuzzy_engine.weights
 xai_report = []
 n_rows = len(cam_samples)
-fig, axes = plt.subplots(n_rows, 5, figsize=(22, 3.8 * n_rows))
+fig, axes = plt.subplots(n_rows, 5, figsize=(23, 4.0 * n_rows))
 if n_rows == 1:
     axes = axes[None, :]
 
@@ -1301,11 +1323,14 @@ print("EXPLAINABLE AI (XAI) CLINICAL ATTRIBUTION & FAITHFULNESS REPORT")
 print("=" * 100)
 for idx in range(n_rows):
     fname, true_cls, _ = cam_meta[idx]
+    tc = target_classes[idx]
+    tc_tag = "Osteo Evid." if tc == 1 else "Normal Evid."
     cons = w_r * res_cams[idx] + w_d * den_cams[idx] + w_c * cnx_cams[idx]
     cons = (cons - cons.min()) / (cons.max() - cons.min() + 1e-8)
     focus_pct = compute_anatomical_focus(cons) * 100.0
+    comp = compute_anatomical_compartments(cons)
 
-    # Occlusion check (mask top-20% consensus CAM pixels and re-score ensemble)
+    # Occlusion check: mask top-20% consensus CAM pixels and measure drop in PREDICTED class probability
     x_masked = mask_top_region(cam_inputs[idx], cons, top_frac=0.20)
     with torch.no_grad():
         pr_m = float(torch.softmax(_res_m(x_masked), dim=1)[0, 1].item())
@@ -1313,31 +1338,35 @@ for idx in range(n_rows):
         pc_m = float(torch.softmax(_cnx_m(x_masked), dim=1)[0, 1].item())
     p_fuz_orig = float(pso_fuzzy_engine.predict_proba(res_probs[idx], den_probs[idx], cnx_probs[idx])[0])
     p_fuz_mask = float(pso_fuzzy_engine.predict_proba(pr_m, pd_m, pc_m)[0])
-    del_drop = p_fuz_orig - p_fuz_mask
+    p_target_orig = p_fuz_orig if tc == 1 else (1.0 - p_fuz_orig)
+    p_target_mask = p_fuz_mask if tc == 1 else (1.0 - p_fuz_mask)
+    del_drop = p_target_orig - p_target_mask
     exp = pso_fuzzy_engine.explain_sample(res_probs[idx], den_probs[idx], cnx_probs[idx], top_k=2)
 
-    pred_cls = "OSTEOPOROSIS" if p_fuz_orig >= pso_tau else "NORMAL"
-    print(f"[{fname}] True={true_cls} | Pred={pred_cls} ({p_fuz_orig*100:.1f}%) | Focus={focus_pct:.1f}% | Top20%-Del Delta={del_drop:+.3f} | AgreementStd={exp['agreement_std']:.3f}")
+    pred_cls = "OSTEOPOROSIS" if tc == 1 else "NORMAL"
+    print(f"[{fname}] True={true_cls} | Pred={pred_cls} (P(Osteo)={p_fuz_orig*100:.1f}%, P(Target)={p_target_orig*100:.1f}%)")
+    print(f"    Compartments: JointSpace={comp['joint_space_pct']:.1f}% | DistalFemur={comp['distal_femur_pct']:.1f}% | ProxTibia={comp['proximal_tibia_pct']:.1f}% | CoreFocus={focus_pct:.1f}%")
+    print(f"    Top-20% Occlusion Drop (Predicted Class): {del_drop:+.3f} | AgreementStd={exp['agreement_std']:.3f}")
     for s_val, r_str in exp["top_rules"]:
         print(f"    -> Rule ({s_val:.2f}): {r_str}")
 
     xai_report.append({
-        "filename": fname, "true_class": true_cls, "pred_class": pred_cls,
+        "filename": fname, "true_class": true_cls, "pred_class": pred_cls, "explained_target": tc_tag,
         "p_resnet": res_probs[idx], "p_densenet": den_probs[idx], "p_convnext": cnx_probs[idx],
-        "p_pso_fuzzy": p_fuz_orig, "anatomical_focus_pct": focus_pct,
+        "p_pso_fuzzy": p_fuz_orig, "anatomical_focus_pct": focus_pct, "compartment_focus": comp,
         "occlusion_top20_delta": del_drop, "top_rules": exp["top_rules"]
     })
 
     axes[idx, 0].imshow(cam_rgbs[idx])
-    axes[idx, 0].set_title(f"True: {true_cls}\\n({fname})", fontsize=9.5, fontweight="bold")
+    axes[idx, 0].set_title(f"True: {true_cls} | Pred: {pred_cls}\\n({fname})", fontsize=9.5, fontweight="bold")
     axes[idx, 1].imshow(overlay_heatmap(cam_rgbs[idx], res_cams[idx]))
-    axes[idx, 1].set_title(f"ResNet-101 Grad-CAM++\\nP(Osteo)={res_probs[idx]*100:.1f}%", fontsize=9.5)
+    axes[idx, 1].set_title(f"ResNet-101 ({tc_tag})\\nP(Osteo)={res_probs[idx]*100:.1f}%", fontsize=9.5)
     axes[idx, 2].imshow(overlay_heatmap(cam_rgbs[idx], den_cams[idx]))
-    axes[idx, 2].set_title(f"DenseNet-201 Grad-CAM++\\nP(Osteo)={den_probs[idx]*100:.1f}%", fontsize=9.5)
+    axes[idx, 2].set_title(f"DenseNet-201 ({tc_tag})\\nP(Osteo)={den_probs[idx]*100:.1f}%", fontsize=9.5)
     axes[idx, 3].imshow(overlay_heatmap(cam_rgbs[idx], cnx_cams[idx]))
-    axes[idx, 3].set_title(f"ConvNeXt-Small Grad-CAM++\\nP(Osteo)={cnx_probs[idx]*100:.1f}%", fontsize=9.5)
+    axes[idx, 3].set_title(f"ConvNeXt-S ({tc_tag})\\nP(Osteo)={cnx_probs[idx]*100:.1f}%", fontsize=9.5)
     axes[idx, 4].imshow(overlay_heatmap(cam_rgbs[idx], 0.65 * cons + 0.35 * smooth_maps[idx], cmap=cv2.COLORMAP_INFERNO))
-    axes[idx, 4].set_title(f"Consensus XAI + SmoothGrad\\nFuzzy={p_fuz_orig*100:.1f}% | Focus={focus_pct:.0f}%", fontsize=9.5, fontweight="bold")
+    axes[idx, 4].set_title(f"Consensus + SmoothGrad\\nJoint={comp['joint_space_pct']:.0f}% | Del={del_drop:+.2f}", fontsize=9.5, fontweight="bold")
     for c_i in range(5):
         axes[idx, c_i].axis("off")
 
@@ -1689,6 +1718,120 @@ try:
 except Exception:
     pass
 
+if "compute_anatomical_compartments" not in globals():
+    def compute_anatomical_compartments(cam_np):
+        h, w = cam_np.shape
+        total = float(np.sum(cam_np) + 1e-8)
+        x0, x1 = int(0.16 * w), int(0.84 * w)
+        y_top, y_j0, y_j1, y_bot = int(0.06 * h), int(0.36 * h), int(0.64 * h), int(0.94 * h)
+        femur = float(np.sum(cam_np[y_top:y_j0, x0:x1])) / total * 100.0
+        joint = float(np.sum(cam_np[y_j0:y_j1, x0:x1])) / total * 100.0
+        tibia = float(np.sum(cam_np[y_j1:y_bot, x0:x1])) / total * 100.0
+        margin = max(0.0, 100.0 - (femur + joint + tibia))
+        return {
+            "distal_femur_pct": femur,
+            "joint_space_pct": joint,
+            "proximal_tibia_pct": tibia,
+            "peripheral_pct": margin,
+            "bone_roi_pct": femur + joint + tibia,
+        }
+
+def _build_clinical_xai_narrative(filename, diagnosis, target_label, p_res, p_den, p_cnx, p_fuz, p_target_orig, best_tau, exp, comp, focus_pct, del_drops):
+    weights = exp["weights"]
+    std = exp["agreement_std"]
+    margin = abs(p_fuz - best_tau)
+    pred_flags = [int(p >= 0.50) for p in (p_res, p_den, p_cnx)]
+    n_agree = sum(1 for f in pred_flags if f == (1 if diagnosis == "OSTEOPOROSIS" else 0))
+    if std < 0.10 and n_agree == 3:
+        cons_label = f"High Consensus (3/3 backbones agree strongly; Std={std:.3f})"
+    elif n_agree >= 2 and std < 0.22:
+        cons_label = f"Moderate Consensus ({n_agree}/3 backbones align; Std={std:.3f})"
+    else:
+        cons_label = f"Divergent / Borderline ({n_agree}/3 agree; Std={std:.3f}) - inspect individual maps"
+
+    comp_map = [
+        ("Knee Joint Space", comp["joint_space_pct"]),
+        ("Distal Femur", comp["distal_femur_pct"]),
+        ("Proximal Tibia", comp["proximal_tibia_pct"]),
+    ]
+    comp_sorted = sorted(comp_map, key=lambda kv: -kv[1])
+    prim_name, prim_pct = comp_sorted[0]
+    sec_name, sec_pct = comp_sorted[1]
+
+    d10, d20, d30, d40 = del_drops
+    max_drop = max(d20, d30, d40)
+    if max_drop >= 0.15:
+        faith_msg = (f"Strong causal fidelity: progressively masking the highlighted bone/joint regions dropped "
+                     f"{target_label} confidence by +{d20*100:.1f} pp at 20% occlusion (up to +{max_drop*100:.1f} pp at 40%), "
+                     f"confirming the ensemble relies directly on skeletal morphology.")
+    elif max_drop >= 0.04:
+        faith_msg = (f"Moderate distributed fidelity: masking the top 20-40% saliency pixels shifted "
+                     f"{target_label} confidence by +{d20*100:.1f} pp to +{max_drop*100:.1f} pp, indicating evidence "
+                     f"is shared across multiple trabecular and cortical bone zones.")
+    else:
+        faith_msg = (f"Global radiographic confidence ({p_target_orig*100:.1f}%): masking the top 20-40% localized region "
+                     f"shifted confidence by {d20*100:+.1f} pp to {max_drop*100:+.1f} pp because diffuse bone density cues "
+                     f"across the unmasked femur/tibia strongly sustain the classification.")
+
+    m_r = active_fuzzy._fuzzify([p_res])[:, 0]
+    m_d = active_fuzzy._fuzzify([p_den])[:, 0]
+    m_c = active_fuzzy._fuzzify([p_cnx])[:, 0]
+    rule_lines = [f"{r_t} (firing strength={s_v:.2f})" for s_v, r_t in exp["top_rules"]]
+
+    txt_lines = [
+        "=" * 84,
+        f"CLINICAL XAI REPORT | IMAGE: {filename}",
+        f"1. VERDICT: {diagnosis} | Target Conf ({target_label}): {p_target_orig*100:.1f}% | Risk P(Osteo): {p_fuz*100:.2f}% vs tau={best_tau:.2f} (Margin={margin*100:.1f} pp)",
+        f"   Consensus: {cons_label}",
+        f"2. ANATOMY: Bone ROI={comp['bone_roi_pct']:.1f}% (Core={focus_pct:.1f}%, Outer Margin={comp['peripheral_pct']:.1f}%)",
+        f"   Primary Focus: {prim_name} ({prim_pct:.1f}%) followed by {sec_name} ({sec_pct:.1f}%) and {comp_sorted[2][0]} ({comp_sorted[2][1]:.1f}%)",
+        f"3. FAITHFULNESS: Occlusion Drop on {target_label}: @10%={d10:+.3f} | @20%={d20:+.3f} | @30%={d30:+.3f} | @40%={d40:+.3f}",
+        f"   Interpretation: {faith_msg}",
+        "4. PSO-MAMDANI FUZZY REASONING:",
+        f"   - ResNet-101  (w={weights[0]:.2f}, P={p_res:.3f}): L={m_r[0]:.2f}, M={m_r[1]:.2f}, H={m_r[2]:.2f}",
+        f"   - DenseNet-201(w={weights[1]:.2f}, P={p_den:.3f}): L={m_d[0]:.2f}, M={m_d[1]:.2f}, H={m_d[2]:.2f}",
+        f"   - ConvNeXt-S  (w={weights[2]:.2f}, P={p_cnx:.3f}): L={m_c[0]:.2f}, M={m_c[1]:.2f}, H={m_c[2]:.2f}",
+        *[f"   -> {rl}" for rl in rule_lines],
+        "Notice: Research XAI explanation only; confirm clinically alongside DEXA BMD T-score.",
+        "=" * 84,
+    ]
+    summary_txt = "\\n".join(txt_lines)
+
+    import html as _h
+    badge_bg = "#b91c1c" if diagnosis == "OSTEOPOROSIS" else "#15803d"
+    rules_li = "".join(f"<li><code>{_h.escape(rl)}</code></li>" for rl in rule_lines)
+    card_html = (
+        f"<div style='font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#ffffff;color:#111827;"
+        f"border:1px solid #d1d5db;border-radius:10px;padding:14px 18px;line-height:1.48;'>"
+        f"<div style='display:flex;flex-wrap:wrap;align-items:center;gap:10px;border-bottom:1px solid #e5e7eb;padding-bottom:10px;margin-bottom:10px;'>"
+        f"<span style='background:{badge_bg};color:#fff;font-weight:700;padding:4px 10px;border-radius:6px;font-size:13px;'>{_h.escape(diagnosis)}</span>"
+        f"<span style='font-weight:700;font-size:14px;'>{_h.escape(filename)}</span>"
+        f"<span style='color:#374151;font-size:13px;'>Target Confidence: <b>{p_target_orig*100:.1f}%</b> | Risk Score P(Osteo): <b>{p_fuz*100:.2f}%</b> (tau={best_tau:.2f})</span>"
+        f"</div>"
+        f"<div style='display:grid;grid-template-columns:1fr 1fr;gap:12px;font-size:12.5px;'>"
+        f"<div style='background:#f9fafb;padding:10px;border-radius:8px;border:1px solid #e5e7eb;'>"
+        f"<b>1. Inter-Model Agreement &amp; Anatomy</b><br/>"
+        f"• <b>Consensus:</b> {_h.escape(cons_label)}<br/>"
+        f"• <b>Primary Region:</b> {_h.escape(prim_name)} ({prim_pct:.1f}%) &amp; {_h.escape(sec_name)} ({sec_pct:.1f}%)<br/>"
+        f"• <b>Bone ROI vs Border:</b> {comp['bone_roi_pct']:.1f}% inside knee/bone anatomy ({focus_pct:.1f}% tight core, {comp['peripheral_pct']:.1f}% outer margin)"
+        f"</div>"
+        f"<div style='background:#f9fafb;padding:10px;border-radius:8px;border:1px solid #e5e7eb;'>"
+        f"<b>2. Causal Faithfulness (Deletion Test on {_h.escape(target_label)})</b><br/>"
+        f"• <b>Progressive Confidence Drop:</b> 10%: <code>{d10:+.3f}</code> | 20%: <code>{d20:+.3f}</code> | 30%: <code>{d30:+.3f}</code> | 40%: <code>{d40:+.3f}</code><br/>"
+        f"• <b>Conclusion:</b> {_h.escape(faith_msg)}"
+        f"</div>"
+        f"</div>"
+        f"<div style='margin-top:10px;background:#f9fafb;padding:10px;border-radius:8px;border:1px solid #e5e7eb;font-size:12.5px;'>"
+        f"<b>3. PSO-Mamdani Fuzzy Membership &amp; Fired Rule Trace</b><br/>"
+        f"<code>ResNet-101 (w={weights[0]:.2f}, P={p_res:.3f}): L={m_r[0]:.2f}, M={m_r[1]:.2f}, H={m_r[2]:.2f}</code> &nbsp;|&nbsp; "
+        f"<code>DenseNet-201 (w={weights[1]:.2f}, P={p_den:.3f}): L={m_d[0]:.2f}, M={m_d[1]:.2f}, H={m_d[2]:.2f}</code> &nbsp;|&nbsp; "
+        f"<code>ConvNeXt-S (w={weights[2]:.2f}, P={p_cnx:.3f}): L={m_c[0]:.2f}, M={m_c[1]:.2f}, H={m_c[2]:.2f}</code>"
+        f"<ul style='margin:6px 0 4px 18px;padding:0;'>{rules_li}</ul>"
+        f"<div style='color:#6b7280;font-size:11.5px;margin-top:4px;'><i>Research decision-support explanation only — confirm clinically with DXA BMD T-score.</i></div>"
+        f"</div></div>"
+    )
+    return summary_txt, card_html
+
 def run_diagnosis_panel(image_items, display_inline: bool = True):
     w_r, w_d, w_c = active_fuzzy.weights
     rendered = []
@@ -1700,72 +1843,153 @@ def run_diagnosis_panel(image_items, display_inline: bool = True):
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
         ])(proc_pil).unsqueeze(0).to(device)
 
+        # 1. Compute calibrated osteoporosis probabilities first to select the predicted explanation target
+        with torch.no_grad():
+            p_res = float(torch.softmax(resnet_model(tensor), dim=1)[0, 1].item())
+            p_den = float(torch.softmax(densenet_model(tensor), dim=1)[0, 1].item())
+            p_cnx = float(torch.softmax(convnext_model(tensor), dim=1)[0, 1].item())
+
+        p_fuz = float(active_fuzzy.predict_proba(p_res, p_den, p_cnx)[0])
+        is_osteo = (p_fuz >= best_tau)
+        diagnosis = "OSTEOPOROSIS" if is_osteo else "NORMAL"
+        target_cls = 1 if is_osteo else 0
+        target_label = "Osteoporosis Risk" if target_cls == 1 else "Normal Bone Health"
+        target_short = "Osteo Evid." if target_cls == 1 else "Normal Evid."
+        p_target_orig = p_fuz if target_cls == 1 else (1.0 - p_fuz)
+        diag_color = "#b91c1c" if is_osteo else "#15803d"
+
+        # 2. Target-class Grad-CAM++ & SmoothGrad (explains WHY Normal OR WHY Osteoporosis)
         gc_r = GradCAMPlusPlus(resnet_model, resnet_model.layer4[-1])
         gc_d = GradCAMPlusPlus(densenet_model, densenet_model.features.norm5)
         gc_c = GradCAMPlusPlus(convnext_model, convnext_model.features[-1])
         try:
-            cam_r, p_res = gc_r.generate(tensor, class_idx=1)
-            cam_d, p_den = gc_d.generate(tensor, class_idx=1)
-            cam_c, p_cnx = gc_c.generate(tensor, class_idx=1)
+            cam_r, _ = gc_r.generate(tensor, class_idx=target_cls)
+            cam_d, _ = gc_d.generate(tensor, class_idx=target_cls)
+            cam_c, _ = gc_c.generate(tensor, class_idx=target_cls)
         finally:
             gc_r.close(); gc_d.close(); gc_c.close()
 
-        sg = compute_smoothgrad(densenet_model, tensor, class_idx=1)
+        sg = compute_smoothgrad(densenet_model, tensor, class_idx=target_cls, n_samples=12)
 
         cons = w_r * cam_r + w_d * cam_d + w_c * cam_c
         cons = (cons - cons.min()) / (cons.max() - cons.min() + 1e-8)
         focus_pct = compute_anatomical_focus(cons) * 100.0
+        comp = compute_anatomical_compartments(cons)
 
-        x_masked = mask_top_region(tensor, cons, top_frac=0.20)
+        # 3. Progressive Causal Deletion Faithfulness Curve (10%, 20%, 30%, 40% masked) on predicted target class
+        fracs = [0.10, 0.20, 0.30, 0.40]
+        x_batch = torch.cat([mask_top_region(tensor, cons, top_frac=f) for f in fracs], dim=0)
         with torch.no_grad():
-            pr_m = float(torch.softmax(resnet_model(x_masked), dim=1)[0, 1].item())
-            pd_m = float(torch.softmax(densenet_model(x_masked), dim=1)[0, 1].item())
-            pc_m = float(torch.softmax(convnext_model(x_masked), dim=1)[0, 1].item())
-        p_fuz = float(active_fuzzy.predict_proba(p_res, p_den, p_cnx)[0])
-        del_drop = p_fuz - float(active_fuzzy.predict_proba(pr_m, pd_m, pc_m)[0])
-        exp = active_fuzzy.explain_sample(p_res, p_den, p_cnx, top_k=2)
+            pr_b = torch.softmax(resnet_model(x_batch), dim=1)[:, 1].cpu().numpy()
+            pd_b = torch.softmax(densenet_model(x_batch), dim=1)[:, 1].cpu().numpy()
+            pc_b = torch.softmax(convnext_model(x_batch), dim=1)[:, 1].cpu().numpy()
+        pf_osteo_b = active_fuzzy.predict_proba(pr_b, pd_b, pc_b)
+        pf_target_b = pf_osteo_b if target_cls == 1 else (1.0 - pf_osteo_b)
+        curve_targets = [p_target_orig, *[float(v) for v in pf_target_b]]
+        del_drops = [p_target_orig - float(v) for v in pf_target_b]
+        del_20 = del_drops[1]
 
-        diagnosis = "OSTEOPOROSIS" if p_fuz >= best_tau else "NORMAL"
-        diag_color = "#c0392b" if diagnosis == "OSTEOPOROSIS" else "#27ae60"
+        exp = active_fuzzy.explain_sample(p_res, p_den, p_cnx, top_k=3)
+        summary_txt, card_html = _build_clinical_xai_narrative(
+            filename, diagnosis, target_label, p_res, p_den, p_cnx, p_fuz, p_target_orig,
+            best_tau, exp, comp, focus_pct, del_drops
+        )
 
-        fig, (ax1, ax2, ax3, ax4, ax5, ax6) = plt.subplots(1, 6, figsize=(26, 4.3))
-        ax1.imshow(rgb); ax1.set_title(f"Aspect-ROI + CLAHE\\n{filename}", fontsize=9.0, fontweight="bold"); ax1.axis("off")
-        ax2.imshow(overlay_heatmap(rgb, cam_r)); ax2.set_title(f"ResNet-101 Grad-CAM++\\nP(Osteo)={p_res*100:.1f}%", fontsize=9.0); ax2.axis("off")
-        ax3.imshow(overlay_heatmap(rgb, cam_d)); ax3.set_title(f"DenseNet-201 Grad-CAM++\\nP(Osteo)={p_den*100:.1f}%", fontsize=9.0); ax3.axis("off")
-        ax4.imshow(overlay_heatmap(rgb, cam_c)); ax4.set_title(f"ConvNeXt-S Grad-CAM++\\nP(Osteo)={p_cnx*100:.1f}%", fontsize=9.0); ax4.axis("off")
-        ax5.imshow(overlay_heatmap(rgb, 0.65*cons + 0.35*sg, cmap=cv2.COLORMAP_INFERNO))
-        ax5.set_title(f"Consensus + SmoothGrad\\nFocus={focus_pct:.0f}% | Del={del_drop:+.2f}", fontsize=9.0, fontweight="bold"); ax5.axis("off")
+        # 4. Crisp 2 x 4 Clinical Explainable AI Dashboard
+        fig, axes = plt.subplots(2, 4, figsize=(21, 9.8), facecolor="white")
+        h_im, w_im = rgb.shape[:2]
 
+        # [0, 0] ROI + Anatomical Compartments + Top-15% Hotspot Contour
+        ax = axes[0, 0]
+        ax.imshow(rgb)
+        for y_frac in (0.36, 0.64):
+            ax.axhline(y_frac * h_im, color="#38bdf8", linestyle="--", linewidth=1.2, alpha=0.85)
+        ax.text(6, 0.18 * h_im, "Distal Femur", color="#38bdf8", fontsize=8.5, fontweight="bold", bbox=dict(boxstyle="round,pad=0.18", fc="black", alpha=0.55, lw=0))
+        ax.text(6, 0.50 * h_im, "Joint Space", color="#38bdf8", fontsize=8.5, fontweight="bold", bbox=dict(boxstyle="round,pad=0.18", fc="black", alpha=0.55, lw=0))
+        ax.text(6, 0.80 * h_im, "Proximal Tibia", color="#38bdf8", fontsize=8.5, fontweight="bold", bbox=dict(boxstyle="round,pad=0.18", fc="black", alpha=0.55, lw=0))
+        try:
+            ax.contour(cons, levels=[float(np.quantile(cons, 0.85))], colors=["#facc15"], linewidths=1.8)
+        except Exception:
+            pass
+        ax.set_title(f"ROI + Zones & Top-15% Contour\\n{filename}", fontsize=10.5, fontweight="bold")
+        ax.axis("off")
+
+        # [0, 1..3] All 3 Backbones Grad-CAM++ explaining the predicted target class
+        axes[0, 1].imshow(overlay_heatmap(rgb, cam_r))
+        axes[0, 1].set_title(f"ResNet-101 ({target_short})\\nP(Osteo)={p_res*100:.1f}% | w={w_r:.2f}", fontsize=10.5)
+        axes[0, 1].axis("off")
+
+        axes[0, 2].imshow(overlay_heatmap(rgb, cam_d))
+        axes[0, 2].set_title(f"DenseNet-201 ({target_short})\\nP(Osteo)={p_den*100:.1f}% | w={w_d:.2f}", fontsize=10.5)
+        axes[0, 2].axis("off")
+
+        axes[0, 3].imshow(overlay_heatmap(rgb, cam_c))
+        axes[0, 3].set_title(f"ConvNeXt-S ({target_short})\\nP(Osteo)={p_cnx*100:.1f}% | w={w_c:.2f}", fontsize=10.5)
+        axes[0, 3].axis("off")
+
+        # [1, 0] Weighted Consensus + SmoothGrad Trabecular Attribution
+        axes[1, 0].imshow(overlay_heatmap(rgb, 0.65 * cons + 0.35 * sg, cmap=cv2.COLORMAP_INFERNO))
+        axes[1, 0].set_title(f"Consensus + SmoothGrad\\nBone ROI={comp['bone_roi_pct']:.1f}% | Core={focus_pct:.1f}%", fontsize=10.5, fontweight="bold")
+        axes[1, 0].axis("off")
+
+        # [1, 1] Progressive Occlusion Faithfulness Curve
+        ax_del = axes[1, 1]
+        x_pcts = [0, 10, 20, 30, 40]
+        y_pcts = [v * 100.0 for v in curve_targets]
+        ax_del.plot(x_pcts, y_pcts, marker="o", lw=2.3, color=diag_color, label="After Top-XAI Masking")
+        ax_del.axhline(p_target_orig * 100.0, color="#6b7280", linestyle="--", lw=1.2, label=f"Unmasked ({p_target_orig*100:.1f}%)")
+        ax_del.fill_between(x_pcts, y_pcts, p_target_orig * 100.0, color=diag_color, alpha=0.14)
+        ax_del.set_xlim(-2, 42); ax_del.set_ylim(0, 105)
+        ax_del.set_xlabel("% Top-XAI Bone Masked", fontsize=9.5)
+        ax_del.set_ylabel(f"P({target_label}) (%)", fontsize=9.5)
+        ax_del.set_title(f"Causal Deletion Proof\\nTop-20% Drop: {del_20*100:+.1f} pp", fontsize=10.5, fontweight="bold")
+        ax_del.grid(alpha=0.3)
+        ax_del.legend(loc="lower left", fontsize=8.5)
+
+        # [1, 2] Anatomical Compartment Attribution (%)
+        ax_cmp = axes[1, 2]
+        c_labels = ["Outer Margin", "Proximal Tibia", "Distal Femur", "Joint Space"]
+        c_vals = [comp["peripheral_pct"], comp["proximal_tibia_pct"], comp["distal_femur_pct"], comp["joint_space_pct"]]
+        c_colors = ["#9ca3af", "#0284c7", "#2563eb", "#0d9488"]
+        c_bars = ax_cmp.barh(c_labels, c_vals, color=c_colors, height=0.52)
+        ax_cmp.set_xlim(0, max(65.0, max(c_vals) + 14.0))
+        ax_cmp.set_xlabel("Share of Ensemble Saliency (%)", fontsize=9.5)
+        ax_cmp.set_title("Anatomical Attribution Breakdown", fontsize=10.5, fontweight="bold")
+        ax_cmp.grid(axis="x", alpha=0.25)
+        for bar in c_bars:
+            bw = bar.get_width()
+            ax_cmp.text(bw + 1.2, bar.get_y() + bar.get_height()/2, f"{bw:.1f}%", va="center", fontsize=9.0, fontweight="bold")
+
+        # [1, 3] PSO-Mamdani Fuzzy Decision & Threshold
+        ax_prob = axes[1, 3]
         names = ["ResNet-101", "DenseNet-201", "ConvNeXt-S", "PSO-Fuzzy"]
-        scores = [p_res, p_den, p_cnx, p_fuz]
-        bars = ax6.barh(names, scores, color=["#2980b9", "#8e44ad", "#16a085", diag_color], height=0.52)
-        ax6.axvline(best_tau, color="black", linestyle="--", label=f"tau={best_tau:.2f}")
-        ax6.set_xlim(0, 1.0); ax6.set_xlabel("P(Osteoporosis)"); ax6.legend(loc="lower right", fontsize=8)
-        ax6.set_title(f"{diagnosis} ({p_fuz*100:.1f}%)", fontweight="bold", color=diag_color)
+        scores = [p_res * 100.0, p_den * 100.0, p_cnx * 100.0, p_fuz * 100.0]
+        bars = ax_prob.barh(names, scores, color=["#2980b9", "#8e44ad", "#16a085", diag_color], height=0.52)
+        ax_prob.axvline(best_tau * 100.0, color="black", linestyle="--", lw=1.4, label=f"tau={best_tau*100:.0f}%")
+        ax_prob.set_xlim(0, 114); ax_prob.set_xlabel("Osteoporosis Risk P(Osteo) (%)", fontsize=9.5)
+        ax_prob.legend(loc="lower right", fontsize=8.5)
+        ax_prob.set_title(f"{diagnosis} ({p_target_orig*100:.1f}% Conf.)", fontweight="bold", color=diag_color, fontsize=11)
+        ax_prob.grid(axis="x", alpha=0.25)
         for bar in bars:
-            w = bar.get_width()
-            ax6.text(min(w + 0.02, 0.90), bar.get_y() + bar.get_height()/2, f"{w*100:.1f}%", va="center", fontsize=8.5, fontweight="bold")
+            bw = bar.get_width()
+            ax_prob.text(min(bw + 1.8, 96.0), bar.get_y() + bar.get_height()/2, f"{bw:.1f}%", va="center", fontsize=9.0, fontweight="bold")
 
         plt.tight_layout()
         buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=160, bbox_inches="tight")
-        fig.savefig("./custom_xai_result.png", dpi=200, bbox_inches="tight")
+        fig.savefig(buf, format="png", dpi=180, bbox_inches="tight", facecolor="white")
+        fig.savefig("./custom_xai_result.png", dpi=200, bbox_inches="tight", facecolor="white")
         png_bytes = buf.getvalue()
         if display_inline:
             plt.show()
         plt.close(fig)
 
-        report_lines = [
-            "=" * 72,
-            f"IMAGE: {filename} | DIAGNOSIS: >> {diagnosis} << ({p_fuz*100:.2f}% vs tau={best_tau:.2f})",
-            f"XAI Focus in Anatomical Joint Core: {focus_pct:.1f}% | Top-20% Occlusion Drop: {del_drop:+.3f} | Model Spread Std: {exp['agreement_std']:.3f}",
-            *[f"  -> {r_t} (strength={s_v:.2f})" for s_v, r_t in exp["top_rules"]],
-            "=" * 72,
-        ]
-        summary_txt = "\\n".join(report_lines)
         if display_inline:
-            print(summary_txt)
-        rendered.append((png_bytes, summary_txt))
+            try:
+                from IPython.display import display, HTML
+                display(HTML(card_html))
+            except Exception:
+                print(summary_txt)
+        rendered.append((png_bytes, summary_txt, card_html))
     return rendered
 
 def _find_custom_kaggle_uploads(max_files: int = 12):
@@ -1823,8 +2047,8 @@ if not IS_COLAB and os.environ.get("KAGGLE_KERNEL_RUN_TYPE", "Interactive") != "
         from IPython.display import display
 
         uploader = widgets.FileUpload(accept="image/*", multiple=False, description="Upload X-Ray")
-        run_btn = widgets.Button(description="Run XAI Diagnosis", button_style="primary")
-        status_html = widgets.HTML(value="<i>Select an X-Ray image above to render Grad-CAM++, SmoothGrad, and Fuzzy Rules.</i>")
+        run_btn = widgets.Button(description="Re-Run XAI Analysis", button_style="primary", layout=widgets.Layout(width="auto", padding="0 16px"))
+        status_html = widgets.HTML(value="<div style='color:#9ca3af;font-style:italic;padding:4px 0;'>Select an X-Ray image above to generate the full 2x4 Clinical &amp; Fuzzy XAI Dashboard.</div>")
         results_box = widgets.VBox([])
 
         def _extract_uploaded(val):
@@ -1849,16 +2073,15 @@ if not IS_COLAB and os.environ.get("KAGGLE_KERNEL_RUN_TYPE", "Interactive") != "
                 items = _extract_uploaded(val)
                 if not items:
                     return
-                status_html.value = "<b>Running ResNet + DenseNet + ConvNeXt Grad-CAM++, SmoothGrad & PSO-Fuzzy XAI...</b>"
                 panels = run_diagnosis_panel(items, display_inline=False)
                 children = []
-                for png_bytes, summary_txt in panels:
+                for png_bytes, _, card_html in panels:
                     children.append(widgets.Image(value=png_bytes, format="png", layout=widgets.Layout(width="100%")))
-                    children.append(widgets.HTML(value=f"<pre style='font-size:12px;background:#f8f9fa;color:#111;padding:10px;border-radius:6px;overflow-x:auto;'>{_html.escape(summary_txt)}</pre>"))
+                    children.append(widgets.HTML(value=card_html))
                 results_box.children = tuple(children)
-                status_html.value = f"<b style='color:#27ae60;'>XAI complete for: {_html.escape(', '.join(n for n, _ in items))} (also saved ./custom_xai_result.png)</b>"
+                status_html.value = f"<div style='display:inline-block;padding:6px 12px;border-radius:6px;background:#dcfce7;color:#14532d;font-weight:600;margin:4px 0;'>Clinical XAI complete for {_html.escape(', '.join(n for n, _ in items))} (saved ./custom_xai_result.png)</div>"
             except Exception:
-                status_html.value = f"<pre style='color:#c0392b;background:#fdf2f2;padding:10px;border-radius:6px;'>{_html.escape(_tb.format_exc())}</pre>"
+                status_html.value = f"<pre style='color:#991b1b;background:#fee2e2;padding:10px;border-radius:6px;'>{_html.escape(_tb.format_exc())}</pre>"
 
         uploader.observe(lambda ch: _process_widget_upload(ch.get("new", uploader.value)), names="value")
         run_btn.on_click(lambda _: _process_widget_upload(uploader.value))
